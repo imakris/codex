@@ -1,3 +1,7 @@
+mod continuation_cyber_access_program;
+
+pub use continuation_cyber_access_program::ContinuationCyberAccessProgram;
+
 use super::step_settings::ResolvedStepSettings;
 use super::token_budget::has_explicit_settings;
 use super::token_budget::resolve_token_budget;
@@ -19,6 +23,7 @@ use arc_swap::ArcSwap;
 use codex_core_plugins::PluginCommandAttribution;
 use codex_core_plugins::ResolvedPluginMetricsOperation;
 use codex_core_plugins::TrustedPluginRoots;
+use codex_exec_server::Environment;
 use codex_exec_server::ExecutorFileSystem;
 use codex_extension_api::SelectedPluginSnapshot;
 use codex_file_system::EnvironmentAccess;
@@ -361,7 +366,12 @@ pub(crate) struct NewTurnContextOptions {
     pub(crate) prompt_cache_ttl: Option<crate::PromptCacheTtl>,
     pub(crate) cyber_access_program: Option<CyberAccessProgram>,
     pub(crate) helper_admission: Option<crate::agent::helper_daybreak::turn::HelperTurnAdmission>,
+    pub(crate) goal_daybreak: Option<crate::GoalDaybreakSnapshot>,
 }
+
+/// Unrecorded input shared with cleanup, even after the active task is detached.
+#[derive(Clone)]
+struct PendingInitialInput(Vec<TurnInput>);
 
 /// The context needed for a single turn of the thread.
 #[derive(Debug)]
@@ -448,6 +458,17 @@ enum TurnContextBuildMode {
 }
 
 impl TurnContext {
+    pub(crate) fn park_initial_input(&self, input: Vec<TurnInput>) {
+        let previous = self.extension_data.insert(PendingInitialInput(input));
+        debug_assert!(previous.is_none());
+    }
+
+    pub(crate) fn take_initial_input(&self) -> Option<Vec<TurnInput>> {
+        self.extension_data
+            .remove::<PendingInitialInput>()
+            .map(|input| Arc::unwrap_or_clone(input).0)
+    }
+
     /// Returns the resolved causal root for this admitted turn.
     pub(crate) fn root_turn_id(&self) -> String {
         self.turn_metadata_state
@@ -747,8 +768,27 @@ impl TurnContext {
     ) -> Option<PluginCommandAttribution> {
         self.extension_data
             .get::<TrustedPluginRoots>()?
-            .resolve_executor_attribution(command, cwd, file_system)
+            .resolve_executor_attribution(command, cwd, file_system, /*sandbox*/ None)
             .await
+    }
+
+    pub(crate) async fn plugin_attribution_for_remote_approval(
+        &self,
+        command: &[String],
+        cwd: &PathUri,
+        environment: &TurnEnvironment,
+    ) -> Option<PluginCommandAttribution> {
+        let roots = self.extension_data.get::<TrustedPluginRoots>()?;
+        let fs = environment.environment().get_filesystem_without_reconnect();
+        let grants = self.granted_permissions(&environment.selection.environment_id);
+        let sandbox = environment.sandbox_context(grants);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            roots.resolve_executor_attribution(command, cwd, fs.as_ref(), Some(&sandbox)),
+        )
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Legacy: returns the frozen initial-turn approval policy.
@@ -1520,8 +1560,14 @@ impl Session {
         turn_context.prompt_cache_ttl = options.prompt_cache_ttl;
         turn_context.cyber_access_program =
             cyber_access_program::for_provider(&turn_context.config, options.cyber_access_program);
+        if let Some(program) = ContinuationCyberAccessProgram::capture(self, &turn_context) {
+            turn_context.extension_data.insert(program);
+        }
         if let Some(admission) = options.helper_admission {
             admission.capture_intent(self, &mut turn_context).await;
+        }
+        if let Some(snapshot) = options.goal_daybreak {
+            snapshot.apply(self, &mut turn_context);
         }
         // Tool observers retain this turn's selection even after a later turn starts.
         if let Some(program) = turn_context.cyber_access_program {

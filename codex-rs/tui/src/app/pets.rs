@@ -9,21 +9,23 @@ impl App {
         screen_size: Size,
         rendered_area: Rect,
     ) -> Result<()> {
-        if self.chat_widget.ambient_pet_image_enabled() {
+        let request = if self.chat_widget.ambient_pet_image_enabled() {
             let ambient_pet_area = self.conversation_area(Rect::new(
                 /*x*/ 0,
                 rendered_area.y,
                 screen_size.width,
                 screen_size.height.saturating_sub(rendered_area.y),
             ));
-            let request = self.chat_widget.ambient_pet_draw(
+            self.chat_widget.ambient_pet_draw(
                 ambient_pet_area,
                 rendered_area.bottom(),
                 tui.shortcut_hud_area,
-            );
-            if let Err(err) = tui.draw_ambient_pet_image(request) {
-                self.handle_ambient_pet_image_render_error(tui, err)?;
-            }
+            )
+        } else {
+            None
+        };
+        if let Err(err) = tui.draw_ambient_pet_image(request) {
+            self.handle_ambient_pet_image_render_error(tui, err)?;
         }
         if let Some(request) = self.chat_widget.pet_picker_preview_draw() {
             if let Err(err) = tui.draw_pet_picker_preview_image(Some(request)) {

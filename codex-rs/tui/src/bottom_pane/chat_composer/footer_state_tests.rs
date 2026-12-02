@@ -71,6 +71,7 @@ fn ambient_pet_footer_width_keeps_status_input_and_cursor_aligned() {
     let options = composer.resolve_render_options(ComposerRenderOptions {
         footer: Some(&footer),
         textarea_right_reserve: 11,
+        surface_right_reserve: 9,
         full_width_footer: true,
         minimum_height: 6,
         separate_status_line: true,

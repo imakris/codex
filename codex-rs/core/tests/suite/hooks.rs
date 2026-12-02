@@ -8,7 +8,10 @@ use codex_config::HookStateToml;
 use codex_config::McpServerConfig;
 use codex_config::test_support::CloudConfigBundleFixture;
 use codex_core::AgentRuntimeOwnership;
+use codex_core::AgentTurnAdmission;
 use codex_core::ForkSnapshot;
+use codex_core::InheritedSessionId;
+use codex_core::RestrictRootCapabilities;
 use codex_core::StartThreadOptions;
 use codex_core::TurnInput;
 use codex_core::TurnInputRequest;
@@ -41,6 +44,7 @@ use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadSettingsOverrides;
+use codex_protocol::protocol::ThreadSource;
 use codex_protocol::protocol::TurnSettingsUpdate;
 use codex_protocol::protocol::TurnSettingsUpdateOutcome;
 use codex_protocol::request_permissions::PermissionGrantScope;
@@ -54,6 +58,7 @@ use core_test_support::TestTargetOs;
 use core_test_support::fs_wait;
 use core_test_support::hooks::mount_hook_mcp;
 use core_test_support::hooks::trust_discovered_hooks;
+pub(super) use core_test_support::hooks::write_updating_pre_tool_use_hook;
 use core_test_support::responses;
 use core_test_support::responses::ev_apply_patch_custom_tool_call;
 use core_test_support::responses::ev_assistant_message;
@@ -100,6 +105,10 @@ const PERMISSION_REQUEST_ALLOW_REASON: &str = "should not be used for allow";
 #[cfg(test)]
 #[path = "hooks_cwd_tests.rs"]
 mod cwd_tests;
+
+#[cfg(test)]
+#[path = "hooks_intercepted_patch_tests.rs"]
+mod intercepted_patch_tests;
 
 #[tokio::test]
 async fn managed_hook_discovery_failure_rejects_session_startup_when_hooks_enabled() -> Result<()> {
@@ -545,54 +554,6 @@ elif mode == "exit_2":
     });
 
     fs::write(&script_path, script).context("write pre tool use hook script")?;
-    fs::write(home.join("hooks.json"), hooks.to_string()).context("write hooks.json")?;
-    Ok(())
-}
-
-pub(super) fn write_updating_pre_tool_use_hook(
-    home: &Path,
-    matcher: &str,
-    updated_input: &Value,
-) -> Result<()> {
-    let script_path = home.join("pre_tool_use_hook.py");
-    let log_path = home.join("pre_tool_use_hook_log.jsonl");
-    let updated_input_json =
-        serde_json::to_string(updated_input).context("serialize updated pre tool input")?;
-    let script = format!(
-        r#"import json
-from pathlib import Path
-import sys
-
-payload = json.load(sys.stdin)
-
-with Path(r"{log_path}").open("a", encoding="utf-8") as handle:
-    handle.write(json.dumps(payload) + "\n")
-
-print(json.dumps({{
-    "hookSpecificOutput": {{
-        "hookEventName": "PreToolUse",
-        "permissionDecision": "allow",
-        "updatedInput": {updated_input_json}
-    }}
-}}))
-"#,
-        log_path = log_path.display(),
-        updated_input_json = updated_input_json,
-    );
-    let hooks = serde_json::json!({
-        "hooks": {
-            "PreToolUse": [{
-                "matcher": matcher,
-                "hooks": [{
-                    "type": "command",
-                    "command": format!("python3 {}", script_path.display()),
-                    "statusMessage": "rewriting pre tool input",
-                }]
-            }]
-        }
-    });
-
-    fs::write(&script_path, script).context("write updating pre tool use hook script")?;
     fs::write(home.join("hooks.json"), hooks.to_string()).context("write hooks.json")?;
     Ok(())
 }
@@ -1603,6 +1564,24 @@ async fn session_end_flushes_transcript_and_ignores_control_output() -> Result<(
     let test = builder.build(&server).await?;
 
     test.submit_turn("persist this before shutdown").await?;
+    let mut options = test.start_thread_options().await;
+    options.session_source = Some(SessionSource::Custom("host".into()));
+    options.thread_source = Some(ThreadSource::Subagent);
+    options
+        .thread_extension_init
+        .insert(AgentRuntimeOwnership::Host);
+    options
+        .thread_extension_init
+        .insert(Arc::new(super::agent_control::HostRuntime) as Arc<dyn AgentTurnAdmission>);
+    options
+        .thread_extension_init
+        .insert(RestrictRootCapabilities);
+    options
+        .thread_extension_init
+        .insert(InheritedSessionId(test.session_configured.session_id));
+    let child = test.thread_manager.start_thread(options).await?;
+    child.thread.shutdown_and_wait().await?;
+
     test.codex.shutdown_and_wait().await?;
 
     let inputs = read_hook_inputs_from_log(
@@ -1611,6 +1590,10 @@ async fn session_end_flushes_transcript_and_ignores_control_output() -> Result<(
             .as_path(),
     )?;
     assert_eq!(inputs.len(), 1);
+    assert_eq!(
+        inputs[0]["session_id"],
+        test.session_configured.session_id.to_string()
+    );
     assert_eq!(inputs[0]["hook_event_name"], "SessionEnd");
     assert_eq!(inputs[0]["reason"], "other");
     assert_eq!(inputs[0]["transcript_exists"], true);
@@ -6027,6 +6010,8 @@ async fn post_tool_use_blocks_when_exec_session_completes_via_write_stdin() -> R
     assert_eq!(post_hook_inputs[0]["hook_event_name"], "PostToolUse");
     assert_eq!(post_hook_inputs[0]["tool_name"], "Bash");
     assert_eq!(post_hook_inputs[0]["tool_use_id"], start_call_id);
+    assert_eq!(post_hook_inputs[0].get("parent_tool_use_id"), None);
+    assert_eq!(post_hook_inputs[0].get("workspace_cwd"), None);
     assert_eq!(post_hook_inputs[0]["tool_input"]["command"], command);
     assert!(
         post_hook_inputs[0]["tool_response"]

@@ -1,6 +1,8 @@
 name: Pet fork sync and release
 
 on:
+  push:
+    branches: [pet-composer-layout]
   workflow_dispatch:
     inputs:
       verify_only:
@@ -18,7 +20,7 @@ on:
 permissions:
   contents: read
 
-# Hosted runners have their own admission queue. One release runs at a time;
+# Hosted runners have their own admission queue. Releases and push verification share one queue;
 # each isolated builder limits native compilation to four local CPU jobs.
 concurrency:
   group: ${{ inputs.tests_only && 'pet-tests' || 'pet-release' }}
@@ -43,7 +45,8 @@ jobs:
         id: candidate
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/pet_release.py prepare ${{ (inputs.verify_only || inputs.tests_only) && '--verify-only' || '' }}
+        # A branch push verifies its exact commit without merging newer upstream changes.
+        run: python3 scripts/pet_release.py prepare ${{ (github.event_name == 'push' || inputs.verify_only || inputs.tests_only) && '--verify-only' || '' }}
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         if: steps.candidate.outputs.build == 'true'
         with:
@@ -147,8 +150,11 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          if ($env:VCToolsInstallDir -notmatch '\\18\\' -or $env:VCToolsInstallDir -notmatch '\\14\.51\.') {
-            throw "Expected Visual Studio 2026 / MSVC 14.51, got $env:VCToolsInstallDir"
+          # Hosted images advance compiler minors; require the supported minimum.
+          $Msvc = [regex]::Match([string]$env:VCToolsInstallDir, '\\MSVC\\(?<version>\d+\.\d+(?:\.\d+){0,2})\\?$')
+          if ($env:VCToolsInstallDir -notmatch '\\18\\' -or -not $Msvc.Success -or
+              [version]$Msvc.Groups['version'].Value -lt [version]'14.51') {
+            throw "Expected Visual Studio 2026 / MSVC 14.51 or newer, got $env:VCToolsInstallDir"
           }
           Write-Host "Using $env:VCToolsInstallDir"
       - name: Install Zig for musl C++ dependencies
@@ -213,7 +219,7 @@ jobs:
 
   publish:
     needs: [prepare, build]
-    if: ${{ !inputs.verify_only && !inputs.tests_only }}
+    if: ${{ github.event_name != 'push' && !inputs.verify_only && !inputs.tests_only }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write

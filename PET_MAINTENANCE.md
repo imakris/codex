@@ -104,7 +104,7 @@ GitHub's hosted job queue and workflow concurrency serialize release attempts.
 The concurrency group retains up to 100 pending scheduled or manual runs.
 Each isolated build declares four Cargo/CMake/native jobs. Local compilation
 still uses the machine's real `queued-build` command. The hosted Windows job
-uses the Visual Studio 2026 image and checks MSVC 14.51. Original OpenAI release
+uses the Visual Studio 2026 image and checks MSVC 14.51 or newer. Original OpenAI release
 workflows depend on private runner groups, signing services and registry trust;
 the fork's small workflow uses standard hosted runners. Source promotion uses
 the dedicated `PET_SYNC_TOKEN`; release API requests use `GITHUB_TOKEN`.

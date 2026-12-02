@@ -69,7 +69,10 @@ async fn open_in_codex_scenario() -> Result<()> {
     let linux_sandbox_exe = None;
     let environment = EnvironmentManager::create_for_tests_with_local(
         /*exec_server_url*/ None,
-        ExecServerRuntimeOptions::new(std::env::current_exe()?, linux_sandbox_exe)?,
+        ExecServerRuntimeOptions::new(
+            core_test_support::exec_server_helper_exe()?,
+            linux_sandbox_exe,
+        )?,
     )
     .await;
     app.environment_manager = Arc::new(environment);
@@ -83,11 +86,15 @@ async fn open_in_codex_scenario() -> Result<()> {
         Arc::clone(&app.environment_manager),
     )
     .await?;
+    let generation = uuid::Uuid::new_v4();
+    app.backend_event_generations
+        .insert(server.backend_id(), generation);
     server
         .start_dynamic_tool_mcp(
             config.clone(),
             app.local_settings.workspace_enabled(&config),
-            app.app_event_tx.clone(),
+            app.app_event_tx
+                .for_connection(server.backend_id(), generation),
             app.dynamic_tool_status_updates.clone(),
         )
         .await?;
@@ -191,6 +198,8 @@ async fn open_in_codex_scenario() -> Result<()> {
     let mut tui = crate::tui::test_support::make_test_tui_with_size(size)?;
     tui.set_owned_screen(/*owned*/ true)?;
     while let Ok(event) = events.try_recv() {
+        assert!(!matches!(event, AppEvent::OpenModelSidebarDocument { .. }));
+        let event = app.accept_backend_completion(event).unwrap();
         boxed_future!(app.handle_event(&mut tui, &mut server, event)).await?;
     }
     boxed_future!(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Draw)).await?;
@@ -377,7 +386,10 @@ async fn open_in_codex_scenario() -> Result<()> {
         .show(SidebarContent::Chooser, PaneFocus::Main);
     let mut revisit = preview("note.md");
     if let AppEvent::OpenModelSidebarDocument { document, .. } = &mut revisit {
-        document.location = Some(crate::markdown_render::SourceLocation { line: 1, column: 1 });
+        document.location = Some(crate::markdown_render::SourceLocation::single(
+            /*line*/ 1,
+            Some(1),
+        ));
     }
     boxed_future!(app.handle_event(&mut tui, &mut server, revisit)).await?;
     boxed_future!(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Draw)).await?;

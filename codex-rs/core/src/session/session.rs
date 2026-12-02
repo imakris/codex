@@ -16,7 +16,7 @@ use crate::agents_md_manager::SessionInstructions;
 use crate::config::ConstraintError;
 use crate::environment_selection::ThreadEnvironments;
 use crate::environment_selection::TurnEnvironmentSnapshot;
-use crate::guardian_review::PendingReviewWrites;
+use crate::guardian_review::PreserveReviewWrites;
 use crate::hook_mcp_executor::CoreHookMcpExecutor;
 use crate::mcp_tool_call::McpToolApprovalContext;
 use crate::responses_metadata::CodexResponsesMetadata;
@@ -77,8 +77,9 @@ pub(crate) struct Session {
     pub(crate) context_ids: ThreadContextIds,
     pub(crate) agent_runtime: AgentRuntimeServices,
     pub(crate) outcome_reporting: Option<AgentOutcomeReporting>,
-    /// Installed by a thread-start contributor and fixed for this session's lifetime.
-    pub(super) pending_review_writes: Option<Arc<PendingReviewWrites>>,
+    pub(super) command_approval_publications: TaskTracker,
+    /// Finish saving review evidence even if the turn that recorded it is interrupted.
+    pub(super) preserve_review_writes: bool,
     pub(crate) installation_id: String,
     pub(super) tx_event: Sender<Event>,
     /// Installed by Guardian before its first review; forwards items and cancellation without
@@ -111,7 +112,7 @@ pub(crate) struct Session {
     pub(crate) mcp_tool_approval_metadata: std::sync::Mutex<McpToolApprovalMetadataMap>,
     pub(super) mcp_elicitation_reviewer_handle: OnceLock<codex_mcp::ElicitationReviewerHandle>,
     pub(super) mcp_elicitation_lifecycle_handle: OnceLock<codex_mcp::ElicitationLifecycle>,
-    pub(super) mcp_prewarm_tx: async_channel::Sender<()>,
+    pub(super) mcp_prewarm_tx: async_channel::Sender<Option<W3cTraceContext>>,
     pub(super) mcp_prewarm_shutdown: CancellationToken,
     pub(super) mcp_prewarm_task: std::sync::Mutex<Option<JoinHandle<()>>>,
     pub(crate) conversation: Arc<RealtimeConversationManager>,
@@ -221,6 +222,7 @@ impl SessionConfiguration {
                 .windows_sandbox_type_from_config(),
             use_legacy_landlock: self.use_legacy_landlock,
             exec_policy: None,
+            plugins: Default::default(),
             mcp_policy: None,
             network_policy: None,
             selected_capability_roots: Vec::new(),
@@ -833,6 +835,7 @@ impl Session {
         analytics_events_client: Option<AnalyticsEventsClient>,
         image_store: Arc<dyn AttachmentStore>,
         thread_store: Arc<dyn ThreadStore>,
+        create_preparation: Option<ThreadStoreCreatePreparation>,
         resume_preparation: Option<ThreadStoreResumePreparation>,
         parent_rollout_thread_trace: ThreadTraceContext,
         attestation_provider: Option<Arc<dyn AttestationProvider>>,
@@ -1140,6 +1143,22 @@ impl Session {
                             anyhow::anyhow!("new thread missing its initial window")
                         })?;
                         let auth = persistence_auth.await;
+                        let (history_base, last_inherited_turn_id, inherited_history_visibility) =
+                            match &fork_persistence {
+                                ForkPersistence::Copied | ForkPersistence::CopiedDeferred => {
+                                    (None, None, InheritedHistoryVisibility::Full)
+                                }
+                                ForkPersistence::Referenced {
+                                    history_base,
+                                    last_inherited_turn_id,
+                                    inherited_history_visibility,
+                                    ..
+                                } => (
+                                    *history_base,
+                                    last_inherited_turn_id.clone(),
+                                    *inherited_history_visibility,
+                                ),
+                            };
                         let params = CreateThreadParams {
                             attached_thread,
                             creator_user_id: auth.as_ref().and_then(CodexAuth::get_chatgpt_user_id),
@@ -1160,19 +1179,9 @@ impl Session {
                             selected_capability_roots: selected_capability_roots.clone(),
                             multi_agent_version: initial_multi_agent_version,
                             history_mode: session_configuration.history_mode,
-                            history_base: match &fork_persistence {
-                                ForkPersistence::Copied | ForkPersistence::CopiedDeferred => None,
-                                ForkPersistence::Referenced { history_base, .. } => *history_base,
-                            },
-                            inherited_history_visibility: match &fork_persistence {
-                                ForkPersistence::Copied | ForkPersistence::CopiedDeferred => {
-                                    InheritedHistoryVisibility::Full
-                                }
-                                ForkPersistence::Referenced {
-                                    inherited_history_visibility,
-                                    ..
-                                } => *inherited_history_visibility,
-                            },
+                            history_base,
+                            last_inherited_turn_id,
+                            inherited_history_visibility,
                             subagent_history_start_ordinal: None,
                             initial_window_id: ids.initial_window_id.clone(),
                             runtime_workspace_roots: Some(config.workspace_roots.clone()),
@@ -1189,13 +1198,30 @@ impl Session {
                                 Arc::clone(&thread_store),
                                 params,
                                 items,
+                                create_preparation,
                                 guard,
                             )
                             .await?
                         } else {
-                            guard
-                                .acquire(LiveThread::create(Arc::clone(&thread_store), params))
-                                .await?
+                            match create_preparation {
+                                Some(preparation) => {
+                                    guard
+                                        .acquire(LiveThread::create_with_preparation(
+                                            Arc::clone(&thread_store),
+                                            params,
+                                            preparation,
+                                        ))
+                                        .await?
+                                }
+                                None => {
+                                    guard
+                                        .acquire(LiveThread::create(
+                                            Arc::clone(&thread_store),
+                                            params,
+                                        ))
+                                        .await?
+                                }
+                            }
                         }
                     }
                     InitialHistory::Resumed(resumed_history) => {
@@ -1920,6 +1946,11 @@ impl Session {
                 workspace_routing.as_ref().clone(),
                 extensions.model_request_contributors().to_vec(),
             )
+            .with_guardian_reply_rendering(
+                thread_extension_data
+                    .get::<crate::client::QuoteGuardianReplies>()
+                    .is_some(),
+            )
             .with_budget_policy(budget_policy.clone())
             .with_executed_tool_calls(executed_tool_calls.clone())
             .with_restored_history(matches!(
@@ -2042,7 +2073,11 @@ impl Session {
                 context_ids,
                 agent_runtime,
                 outcome_reporting,
-                pending_review_writes: services.thread_extension_data.get(),
+                command_approval_publications: TaskTracker::new(),
+                preserve_review_writes: services
+                    .thread_extension_data
+                    .get::<PreserveReviewWrites>()
+                    .is_some(),
                 installation_id,
                 tx_event: tx_event.clone(),
                 parent_observer_event_tx: OnceLock::new(),

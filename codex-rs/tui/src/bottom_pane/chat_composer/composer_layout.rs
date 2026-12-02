@@ -117,6 +117,7 @@ impl ChatComposer {
         options: ComposerRenderOptions<'_>,
     ) -> ComposerLayout {
         let footer_width = self.footer_width_with_options(area.width, options);
+        let surface_width = area.width.saturating_sub(options.surface_right_reserve);
         let ComposerRows {
             above_input,
             thumbnails: thumbnail_height,
@@ -143,7 +144,7 @@ impl ChatComposer {
             .as_ref()
             .map_or(0, |strip| strip.desired_height(area.width) + 1);
         let shortcuts_above = self.shortcuts_above_composer(options);
-        let (composer_rect, popup_rect, mut footer_rect) = if shortcuts_above {
+        let (mut composer_rect, popup_rect, mut footer_rect) = if shortcuts_above {
             let [shortcuts, composer, footer] = Layout::vertical([
                 Constraint::Max(above_input),
                 Constraint::Min(3 + voice_rows),
@@ -209,6 +210,10 @@ impl ChatComposer {
         let available = textarea_rect.height.saturating_sub(consumed);
         textarea_rect.y = thumbnails.bottom();
         textarea_rect.height = available - thumbnails.height;
+        // A default-background tail keeps fading stars from triggering a clear
+        // to the end of the row through an out-of-band Sixel image.
+        // The fork already narrows the composer to protect the input beside the pet.
+        composer_rect.width = composer_rect.width.min(surface_width);
         ComposerLayout {
             thumbnails,
             status,

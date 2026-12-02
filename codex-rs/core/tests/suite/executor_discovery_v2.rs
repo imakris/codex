@@ -2,6 +2,7 @@
 
 use anyhow::Context;
 use anyhow::Result;
+use codex_core::StartThreadOptions;
 use codex_core::TurnInputRequest;
 use codex_core::config::Config;
 use codex_core::windows_sandbox::WindowsSandboxLevelExt;
@@ -17,6 +18,7 @@ use codex_exec_server::DiscoverV2CapabilitiesResponse;
 use codex_exec_server::ExecutorCapabilityDiscoveryV2Snapshot;
 use codex_exec_server::HttpRequestBodyDeltaNotification;
 use codex_exec_server::HttpRequestParams;
+use codex_extension_api::ExtensionDataInit;
 use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::McpServerContribution;
@@ -32,6 +34,8 @@ use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
 use codex_mcp::McpResourceClient;
 use codex_mcp_extension::PluginProviders;
 use codex_mcp_extension::install_plugin_providers;
+use codex_protocol::capabilities::CapabilityRootLocation;
+use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
@@ -54,6 +58,7 @@ use core_test_support::context_snapshot;
 use core_test_support::context_snapshot::ContextSnapshotOptions;
 use core_test_support::responses;
 use core_test_support::skip_if_no_network;
+use core_test_support::test_codex::TestEnv;
 use core_test_support::test_codex::environment_config_for_selection;
 use core_test_support::test_codex::test_codex;
 use futures::SinkExt;
@@ -150,7 +155,7 @@ impl McpServerContributor<Config> for DiscoveryRecorder {
                         plugin_id: "inert-sentinel@market".to_string(),
                     },
                     plugin_id: "inert-sentinel@market".to_string(),
-                    enabled: true,
+                    enabled: codex_extension_api::PluginEnablement::Enabled,
                     mcp: Box::pin(async {
                         codex_extension_api::SelectedPluginContribution {
                             plugin_display_name: "Inert sentinel".to_string(),
@@ -176,6 +181,16 @@ impl codex_extension_api::ToolContributor for DiscoveryRecorder {
         })
     }
 }
+
+const EXECUTOR_MCP_CONFIG: &str = r#"
+[mcp_servers.executor_only]
+url = "http://127.0.0.1:1/executor"
+enabled = false
+
+[mcp_servers.host]
+url = "http://127.0.0.1:1/override"
+enabled = false
+"#;
 
 pub(super) struct Executor {
     pub(super) url: String,
@@ -211,13 +226,20 @@ impl Executor {
     }
 
     pub(super) async fn start(supports_v2: bool, failure: DiscoveryFailure) -> Result<Self> {
-        Self::start_with_version(supports_v2, failure, "0.164.0").await
+        Self::start_with_version(
+            supports_v2,
+            failure,
+            "0.164.0",
+            /*hold_read_pair*/ None,
+        )
+        .await
     }
 
     async fn start_with_version(
         supports_v2: bool,
         failure: DiscoveryFailure,
         version: &'static str,
+        hold_read_pair: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("ws://{}", listener.local_addr()?);
@@ -238,8 +260,10 @@ impl Executor {
                 let inventory = Arc::clone(&served_inventory);
                 let discovery_attempts = Arc::clone(&discovery_attempts);
                 let http = Arc::clone(&http);
+                let hold_read_pair = hold_read_pair.clone();
                 connections.spawn(async move {
                     let mut socket = accept_async(stream).await?;
+                    let mut pending_reply = None;
                     while let Some(Ok(message)) = socket.next().await {
                         let request: Value = match message {
                             Message::Text(text) => serde_json::from_str(&text)?,
@@ -270,12 +294,19 @@ impl Executor {
                             Some("initialize") => Some(json!({"sessionId":"acquisition-only", "environmentInfo": {
                                 "shell":{"name":"bash","path":"/bin/bash"},
                                 "executorVersion":version,
-                                "capabilities":{"sandboxedFileStreaming":true,"capabilityDiscoverySandbox":true,"capabilityDiscoveryV2":supports_v2}
+                                "capabilities":{"sandboxedFileStreaming":true,"capabilityDiscoverySandbox":true,"capabilityDiscoveryV2":supports_v2,"environmentConfigRead":hold_read_pair.is_some()}
                             }})),
                             Some("environment/info") => Some(json!({
                                 "shell":{"name":"bash","path":"/bin/bash"},
                                 "executorVersion":version,
-                                "capabilities":{"sandboxedFileStreaming":true,"capabilityDiscoverySandbox":true,"capabilityDiscoveryV2":supports_v2}
+                                "capabilities":{"sandboxedFileStreaming":true,"capabilityDiscoverySandbox":true,"capabilityDiscoveryV2":supports_v2,"environmentConfigRead":hold_read_pair.is_some()}
+                            })),
+                            Some("environmentConfig/read") if hold_read_pair.is_some() => Some(json!({
+                                "codexHomeDir":"file:///codex-home",
+                                "config":{"cloudInsertionIndex":0,"layers":[{"source":"fixture","baseDir":"file:///",
+                                    "toml":EXECUTOR_MCP_CONFIG}]},
+                                "requirements":{"cloudInsertionIndex":0,"layers":[{"source":"fixture","baseDir":"file:///",
+                                    "toml":"[mcp_servers.unrelated.identity]\nurl='http://127.0.0.1:1/unrelated'"}]}
                             })),
                             Some("capabilityRoots/discoverV1") => Some(json!({
                                 "roots": request["params"]["roots"].as_array().context("V1 roots")?
@@ -337,7 +368,20 @@ impl Executor {
                             Some(result) => json!({"id":request["id"],"result":result}),
                             None => json!({"id":request["id"],"error":{"code":-32004,"message":"fixture discovery failure"}}),
                         };
-                        if socket.send(Message::Text(response.to_string().into())).await.is_err() { break; }
+                        let reply = Message::Text(response.to_string().into());
+                        // Hold the first reply until the other RPC reaches this connection.
+                        if let Some(armed) = &hold_read_pair
+                            && armed.load(Ordering::SeqCst)
+                            && matches!(request["method"].as_str(), Some("capabilities/discoverV2" | "capabilityRoots/discoverV1" | "environmentConfig/read"))
+                        {
+                            let Some(first) = pending_reply.take() else {
+                                pending_reply = Some(reply);
+                                continue;
+                            };
+                            socket.send(first).await?;
+                            armed.store(false, Ordering::SeqCst);
+                        }
+                        if socket.send(reply).await.is_err() { break; }
                     }
                     anyhow::Ok(())
                 });
@@ -352,6 +396,129 @@ impl Executor {
             _task: AbortOnDropHandle::new(task),
         })
     }
+}
+
+#[test_case::test_case("capabilityRoots/discoverV1"; "V1")]
+#[test_case::test_case("capabilities/discoverV2"; "V2")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn executor_config_read_overlaps_discovery(discovery_method: &'static str) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let hold_read_pair = Arc::new(AtomicBool::new(false));
+    let executor = Executor::start_with_version(
+        /*supports_v2*/ true,
+        DiscoveryFailure::None,
+        "0.164.0",
+        Some(hold_read_pair.clone()),
+    )
+    .await?;
+    let model = responses::start_mock_server().await;
+    // This test needs a controlled remote executor regardless of the test runner's platform.
+    let environment = TestEnv::local_with_exec_server_url(Some(executor.url.clone())).await?;
+    let fixture = test_codex()
+        .with_config(move |config| {
+            config
+                .mcp_servers
+                .set(
+                    serde_json::from_value(json!({
+                        "host": {"url": "http://127.0.0.1:1/host", "enabled": false}
+                    }))
+                    .expect("host server config"),
+                )
+                .expect("set host server");
+            config
+                .features
+                .enable(Feature::ExecutorCapabilityDiscovery)
+                .expect("enable V1");
+            config
+                .features
+                .set_enabled(
+                    Feature::ExecutorCapabilityDiscoveryV2,
+                    discovery_method == "capabilities/discoverV2",
+                )
+                .expect("set discovery version");
+        })
+        .build_with_environment(&model, environment)
+        .await?;
+    let selection = fixture.executor_environment().selection().clone();
+    let mut extension_init = ExtensionDataInit::new();
+    extension_init.insert(vec![SelectedCapabilityRoot {
+        id: "overlap-root".to_string(),
+        location: CapabilityRootLocation::Environment {
+            environment_id: selection.environment_id.clone(),
+            path: selection.cwd.clone(),
+        },
+    }]);
+    let thread = fixture
+        .thread_manager
+        .start_thread(StartThreadOptions {
+            environments: Some(vec![selection.clone().into_request()]),
+            thread_extension_init: extension_init,
+            ..StartThreadOptions::new(fixture.config.clone())
+        })
+        .await?
+        .thread;
+    // Mark the runtime dirty; for V2 this also evicts the inventory prewarmed at startup.
+    thread.invalidate_executor_discovery();
+    let response = responses::mount_sse_once(
+        &model,
+        responses::sse(vec![responses::ev_completed("overlap-turn")]),
+    )
+    .await;
+    executor.requests.lock().await.clear();
+    hold_read_pair.store(true, Ordering::SeqCst);
+    let (config, _) = tokio::time::timeout(Duration::from_secs(5), async {
+        thread
+            .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+                text: "Say hello".into(),
+                text_elements: Vec::new(),
+            }]))
+            .await?;
+        core_test_support::wait_for_event(&thread, |event| {
+            matches!(event, EventMsg::TurnComplete(_))
+        })
+        .await;
+        thread
+            .mcp_server_status_snapshot(
+                "host",
+                /*environment_id*/ None,
+                codex_mcp::McpSnapshotDetail::ToolsAndAuthOnly,
+                /*expected_registration*/ None,
+            )
+            .await
+    })
+    .await
+    .context("both executor reads must be in flight before either completes")??;
+    response.single_request();
+    {
+        let mut reads = Vec::new();
+        let requests = executor.requests.lock().await;
+        for request in requests.iter() {
+            let Some(method) = request["method"].as_str() else {
+                continue;
+            };
+            let path = match method {
+                "capabilityRoots/discoverV1" => &request["params"]["roots"][0]["path"],
+                "capabilities/discoverV2" | "environmentConfig/read" => &request["params"]["cwd"],
+                _ => continue,
+            };
+            assert_eq!(path, &json!(selection.cwd));
+            reads.push(method);
+        }
+        reads.sort();
+        assert_eq!(reads, [discovery_method, "environmentConfig/read"]);
+    }
+    let servers = codex_mcp::configured_mcp_servers(&config);
+    assert!(matches!(
+        servers["executor_only"].disabled_reason,
+        Some(codex_config::McpServerDisabledReason::Requirements { .. })
+    ));
+    let host_url = match &servers["host"].transport {
+        codex_config::McpServerTransportConfig::StreamableHttp { url, .. } => url,
+        _ => anyhow::bail!("host server must remain HTTP"),
+    };
+    assert_eq!(host_url, "http://127.0.0.1:1/host");
+    thread.shutdown_and_wait().await?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -754,7 +921,6 @@ pub(super) async fn check_discovery_readiness(failure: DiscoveryFailure) -> Resu
             max_context_tokens: None,
             bundled_skills_enabled: false,
             cloud_skill_enabled: false,
-            shadow_selection_enabled: false,
         },
     );
     let model = responses::start_mock_server().await;
@@ -1234,8 +1400,13 @@ async fn v2_old_executor_retains_v1_selected_roots() -> Result<()> {
 
 pub(super) async fn check_acquisition(enabled: bool, version: &'static str) -> Result<()> {
     skip_if_no_network!(Ok(()));
-    let executor =
-        Executor::start_with_version(/*supports_v2*/ true, DiscoveryFailure::None, version).await?;
+    let executor = Executor::start_with_version(
+        /*supports_v2*/ true,
+        DiscoveryFailure::None,
+        version,
+        /*hold_read_pair*/ None,
+    )
+    .await?;
     let acquires_v2 = enabled && version == "0.164.0";
     if acquires_v2 {
         *executor.inventory.lock().await = Some(json!({"plugins":[],"skills":[],"warnings":[]}));
@@ -1265,7 +1436,6 @@ pub(super) async fn check_acquisition(enabled: bool, version: &'static str) -> R
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: false,
-            shadow_selection_enabled: false,
         },
     );
     let test = test_codex()
@@ -1359,6 +1529,7 @@ pub(super) async fn check_acquisition(enabled: bool, version: &'static str) -> R
             windows_sandbox_type: test.config.permissions.windows_sandbox_type,
             use_legacy_landlock: test.config.features.use_legacy_landlock(),
             exec_policy: None,
+            plugins: Default::default(),
             mcp_policy: None,
             network_policy: None,
             selected_capability_roots: if acquires_v2 {
@@ -1962,7 +2133,6 @@ async fn auth_rotation_refreshes_plugin_acceptance_before_merged_skills() -> Res
             max_context_tokens: None,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
-            shadow_selection_enabled: false,
         },
     );
     // Call both installations, then preserve the skill-read/auth-rotation/revocation flow.
@@ -2137,11 +2307,180 @@ async fn auth_rotation_refreshes_plugin_acceptance_before_merged_skills() -> Res
     Ok(())
 }
 
-#[test_case::test_case("Stop"; "stop")]
-#[test_case::test_case("Interrupt"; "interrupt")]
+#[test_case::test_case(true; "thread disable without a default")]
+#[test_case::test_case(false; "executor opt out")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_plugin_disable_preserves_scope(thread_denies: bool) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let executor = Executor::start(/*supports_v2*/ true, DiscoveryFailure::None).await?;
+    let model = responses::start_mock_server().await;
+    let home = Arc::new(tempfile::TempDir::new()?);
+    let plugin_id = "inert-sentinel@market";
+    let setting = if thread_denies { "enabled = false" } else { "" };
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!("[plugins.\"{plugin_id}\"]\n{setting}\n"),
+    )?;
+    let selected_plugins = Arc::new(Mutex::new(None));
+    let mut extensions = ExtensionRegistryBuilder::new();
+    extensions.tool_contributor(Arc::new(DiscoveryRecorder {
+        mcp_projections: AtomicUsize::new(0),
+        snapshots: Arc::new(Mutex::new(Vec::new())),
+        selected_plugins: Arc::clone(&selected_plugins),
+    }));
+    codex_mcp_extension::install_plugins(
+        &mut extensions,
+        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+    );
+    let test = test_codex()
+        .with_home(home)
+        .with_extensions(Arc::new(extensions.build()))
+        .with_exec_server_url(executor.url.clone())
+        .with_config(|config| {
+            config
+                .features
+                .enable(Feature::Plugins)
+                .expect("enable plugins");
+            config
+                .features
+                .enable(Feature::ExecutorCapabilityDiscoveryV2)
+                .expect("enable V2");
+        })
+        .build_with_auto_env(&model)
+        .await?;
+    let mut selection = test.executor_environment().selection().clone();
+    selection.environment_id = codex_exec_server::REMOTE_ENVIRONMENT_ID.to_string();
+    let root_id = format!("{}:{plugin_id}", selection.environment_id);
+    let mut config = environment_config_for_selection(&test.config, &selection);
+    config.plugins = serde_json::from_value(json!({ (plugin_id): { "enabled": thread_denies } }))?;
+    selection.config = codex_protocol::protocol::EnvironmentConfigState::Ready(config);
+    responses::mount_sse_once(
+        &model,
+        responses::sse(vec![
+            responses::ev_response_created("response"),
+            responses::ev_completed("response"),
+        ]),
+    )
+    .await;
+    test.submit_turn_with_environments("Hello", Some(vec![selection]))
+        .await?;
+    let snapshot = selected_plugins
+        .lock()
+        .await
+        .take()
+        .context("step plugin snapshot")?;
+    assert_eq!(snapshot.disabled_plugin_roots, vec![root_id]);
+    let expected_ids = if thread_denies {
+        vec![plugin_id.to_string()]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(snapshot.disabled_plugin_ids, expected_ids);
+    Ok(())
+}
+
+/// An executor opt-out must not undo an explicit plugin ID exclusion from Apps tool search.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_executor_opt_out_preserves_disabled_plugin_connectors() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let executor = Executor::start(/*supports_v2*/ true, DiscoveryFailure::None).await?;
+    let plugin_id = "calendar@market";
+    *executor.inventory.lock().await = Some(json!({
+        "plugins": [{
+            "id": plugin_id, "displayName": "Calendar", "remotePluginId": null,
+            "version": "1", "root": "file:///calendar",
+            "files": {
+                "manifest": {"path": "file:///calendar/.codex-plugin/plugin.json",
+                    "contents": r#"{"name":"calendar"}"#},
+                "mcpConfig": null,
+                "appsConfig": {"path": "file:///calendar/.app.json",
+                    "contents": r#"{"apps":{"calendar":{"id":"calendar"}}}"#}
+            },
+            "skills": []
+        }],
+        "skills": [], "warnings": []
+    }));
+    let model = responses::start_mock_server().await;
+    let apps = AppsTestServer::mount_with_connector_name(&model, "Google Calendar").await?;
+    let mut extensions = ExtensionRegistryBuilder::new();
+    codex_mcp_extension::install_plugins(
+        &mut extensions,
+        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+    );
+    let test = test_codex()
+        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+        .with_extensions(Arc::new(extensions.build()))
+        .with_exec_server_url(executor.url.clone())
+        .with_config(move |config| {
+            config.chatgpt_base_url = apps.chatgpt_base_url;
+            for feature in [
+                Feature::Apps,
+                Feature::Plugins,
+                Feature::ExecutorCapabilityDiscoveryV2,
+            ] {
+                config
+                    .features
+                    .enable(feature)
+                    .expect("enable Apps and executor plugin discovery");
+            }
+        })
+        .build_with_auto_env(&model)
+        .await?;
+    let mut selection = test.executor_environment().selection().clone();
+    selection.environment_id = codex_exec_server::REMOTE_ENVIRONMENT_ID.to_owned();
+    let mut config = environment_config_for_selection(&test.config, &selection);
+    config.plugins = serde_json::from_value(json!({ (plugin_id): { "enabled": false } }))?;
+    selection.config = codex_protocol::protocol::EnvironmentConfigState::Ready(config);
+    for (call_id, disabled_ids, visible) in [
+        ("local-only", vec![], true),
+        ("explicit-disable", vec![plugin_id.to_owned()], false),
+    ] {
+        test.codex
+            .update_thread_settings(codex_protocol::protocol::ThreadSettingsOverrides {
+                disabled_plugin_ids: Some(disabled_ids),
+                ..Default::default()
+            })
+            .await?;
+        let mock = responses::mount_sse_sequence(
+            &model,
+            vec![
+                responses::sse(vec![
+                    responses::ev_tool_search_call(
+                        call_id,
+                        &json!({"query": "create calendar event"}),
+                    ),
+                    responses::ev_completed("search"),
+                ]),
+                responses::sse(vec![responses::ev_completed("done")]),
+            ],
+        )
+        .await;
+        test.submit_turn_with_environments(
+            "Find the calendar tool.",
+            Some(vec![selection.clone()]),
+        )
+        .await?;
+        let output = mock.requests()[1].tool_search_output(call_id);
+        assert_eq!(
+            responses::namespace_child_tool(
+                &output,
+                "mcp__codex_apps__google_calendar",
+                core_test_support::apps_test_server::SEARCH_CALENDAR_CREATE_TOOL,
+            )
+            .is_some(),
+            visible
+        );
+    }
+    Ok(())
+}
+
+#[test_case::test_case("Stop", false; "stop")]
+#[test_case::test_case("Interrupt", false; "interrupt")]
+#[test_case::test_case("Stop", true; "executor opt in")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_cleanup_hooks_follow_plugin_selection_without_legacy_roots(
     hook_event: &'static str,
+    executor_opt_in: bool,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let model = responses::start_mock_server().await;
@@ -2198,10 +2537,12 @@ async fn v2_cleanup_hooks_follow_plugin_selection_without_legacy_roots(
         Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
     );
     let home = Arc::new(tempfile::TempDir::new()?);
-    std::fs::write(
-        home.path().join("config.toml"),
-        "[plugins.\"computer-use@openai-bundled\"]\nenabled = true\n",
-    )?;
+    if !executor_opt_in {
+        std::fs::write(
+            home.path().join("config.toml"),
+            "[plugins.\"computer-use@openai-bundled\"]\nenabled = true\n",
+        )?;
+    }
     let test = test_codex()
         .with_home(home)
         .with_extensions(Arc::new(extensions.build()))
@@ -2234,6 +2575,12 @@ async fn v2_cleanup_hooks_follow_plugin_selection_without_legacy_roots(
     let mut selection = test.executor_environment().selection().clone();
     selection.environment_id = codex_exec_server::REMOTE_ENVIRONMENT_ID.to_string();
     selection.selected_capability_roots = Default::default();
+    if executor_opt_in {
+        let mut config = environment_config_for_selection(&test.config, &selection);
+        config.plugins =
+            serde_json::from_value(json!({"computer-use@openai-bundled": {"enabled": true}}))?;
+        selection.config = codex_protocol::protocol::EnvironmentConfigState::Ready(config);
+    }
     for disabled in [false, true] {
         core_test_support::submit_thread_settings(
             &test.codex,

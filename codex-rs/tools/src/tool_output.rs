@@ -1,4 +1,5 @@
 use codex_code_mode::CodeModeToolResult;
+use codex_protocol::mcp::CallToolResult;
 use codex_protocol::models::AudioReference;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
@@ -49,14 +50,25 @@ pub trait ToolOutput: Send {
 
     fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem;
 
+    /// Borrows the underlying MCP result when it has not been replaced by another output.
+    fn mcp_result(&self) -> Option<&CallToolResult> {
+        None
+    }
+
+    /// Identifies a committed operation performed by another tool during this call.
+    /// Its post-hook uses this name, and interruption preserves its execution outcome.
+    fn committed_tool_name(&self) -> Option<&str> {
+        None
+    }
+
     /// Returns the tool call id exposed to `PostToolUse` hooks for this output.
     fn post_tool_use_id(&self, call_id: &str) -> String {
         call_id.to_string()
     }
 
-    /// Returns the original local execution cwd for hook input, including delayed
-    /// results. Remote commands return `None` to retain the host hook cwd.
-    /// This does not change the local directory used to launch the hook process.
+    /// Returns the original effective execution cwd for hook input, including delayed
+    /// results. Hook dispatch retains the host fallback for remote tools' local hooks.
+    /// This does not change the directory used to launch the hook process.
     fn post_tool_use_cwd(&self) -> Option<PathUri> {
         None
     }
@@ -82,6 +94,11 @@ pub trait ToolOutput: Send {
         CodeModeToolResult::from(response_input_to_code_mode_result(
             self.to_response_item("", payload),
         ))
+    }
+
+    /// Hands the final result to JavaScript, moving an already prepared value when possible.
+    fn into_code_mode_result(self: Box<Self>, payload: &ToolPayload) -> CodeModeToolResult {
+        self.code_mode_result(payload)
     }
 
     /// Returns the host-observed result fields for executed-tool passthrough.
@@ -130,6 +147,10 @@ where
         (**self).post_tool_use_id(call_id)
     }
 
+    fn committed_tool_name(&self) -> Option<&str> {
+        (**self).committed_tool_name()
+    }
+
     fn post_tool_use_cwd(&self) -> Option<PathUri> {
         (**self).post_tool_use_cwd()
     }
@@ -138,12 +159,20 @@ where
         (**self).post_tool_use_input(payload)
     }
 
+    fn mcp_result(&self) -> Option<&CallToolResult> {
+        (**self).mcp_result()
+    }
+
     fn post_tool_use_response(&self, call_id: &str, payload: &ToolPayload) -> Option<JsonValue> {
         (**self).post_tool_use_response(call_id, payload)
     }
 
     fn code_mode_result(&self, payload: &ToolPayload) -> CodeModeToolResult {
         (**self).code_mode_result(payload)
+    }
+
+    fn into_code_mode_result(self: Box<Self>, payload: &ToolPayload) -> CodeModeToolResult {
+        (*self).into_code_mode_result(payload)
     }
 
     fn tool_result_metadata(&self) -> ToolResultMetadata {

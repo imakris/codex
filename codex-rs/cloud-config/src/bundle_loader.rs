@@ -29,12 +29,17 @@ pub async fn managed_config_auth_manager(
     let Some(service_config) = requirements.config_server.as_ref() else {
         return Ok(None);
     };
-    crate::config_server_auth_manager(service_config, auth.codex_home, &auth.auth_route_config)
-        .await
-        .map(Some)
+    crate::config_server_auth_manager(
+        service_config,
+        auth.codex_home,
+        &auth.auth_route_config,
+        /*previous*/ None,
+    )
+    .await
+    .map(Some)
 }
 
-/// How to sign in when the config server has no saved OAuth grant.
+/// How to authorize with the config server.
 pub enum ConfigServerLoginMethod {
     Browser,
     DeviceCode { present: fn(&OAuthDeviceCodePrompt) },
@@ -62,6 +67,14 @@ pub(crate) async fn ensure_config_server_login_with_manager(
     let Some(attempt) = manager.start_login_if_required().await? else {
         return Ok(());
     };
+    sign_in(manager, attempt, method).await
+}
+
+pub(crate) async fn sign_in(
+    manager: &OAuthSessionManager,
+    attempt: codex_login::OAuthLoginAttempt<'_>,
+    method: ConfigServerLoginMethod,
+) -> std::io::Result<()> {
     match method {
         ConfigServerLoginMethod::Browser => attempt.login(CONFIG_SERVER_LOGIN_FAILURE).await,
         ConfigServerLoginMethod::DeviceCode { present } => {
@@ -87,13 +100,14 @@ pub async fn managed_config_bundle_loader(
     codex_home: PathBuf,
     factory: HttpClientFactory,
     requirements: &ConfigRequirementsToml,
+    previous: Option<&ConfigServerResolution>,
 ) -> CloudConfigBundleLoader {
     if let Some(service_config) = requirements.config_server.as_ref() {
         return crate::config_server_bundle_loader(
             service_config.clone(),
             codex_home,
             &codex_login::AuthRouteConfig::from_http_client_factory(factory),
-            /*previous*/ None,
+            previous,
         )
         .await;
     }

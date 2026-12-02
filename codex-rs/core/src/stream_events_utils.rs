@@ -341,6 +341,7 @@ pub(crate) fn apply_answer_moderation(
         && answer.id == decision.item_id
     {
         answer.moderation = Some(codex_protocol::items::AgentMessageModeration {
+            prompt_wellbeing_results: decision.prompt_wellbeing_results.clone(),
             moderated: decision.moderated,
             display: decision.display.clone(),
         });
@@ -467,7 +468,11 @@ pub(crate) async fn handle_output_item_done(
             output.last_agent_message = finalized_facts.and_then(|facts| facts.last_agent_message);
         }
         // The tool request should be answered directly (or was denied); push that response into the transcript.
-        Err(FunctionCallError::RespondToModel(message)) => {
+        Err(
+            FunctionCallError::RespondToModel(message)
+            | FunctionCallError::FailedBeforeExecution(message)
+            | FunctionCallError::Blocked(message),
+        ) => {
             ctx.sess
                 .services
                 .executed_tool_calls

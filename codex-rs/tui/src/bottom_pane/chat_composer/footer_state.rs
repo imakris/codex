@@ -81,6 +81,7 @@ pub(crate) struct ComposerRenderOptions<'a> {
         Option<&'a std::cell::RefCell<crate::rendered_selection::RenderedSelection>>,
     /// Reserve a shared hint row independently of whether it currently contains a notice.
     pub(crate) composer_gap: Option<&'a crate::bottom_pane::ComposerGap>,
+    pub(crate) stream_interrupt_key: Option<ShortcutHint>,
     pub(crate) working_tip: Option<&'a crate::turn_tip::TurnTip>,
     pub(crate) warning_count: usize,
     pub(crate) textarea_right_reserve: u16,
@@ -90,6 +91,8 @@ pub(crate) struct ComposerRenderOptions<'a> {
     pub(crate) footer_image_rows: Option<(u16, u16)>,
     /// Keep an adjacent image inside the composer allocation, including short drafts.
     pub(crate) minimum_height: u16,
+    /// Part of the text reserve that must also stay outside the painted surface.
+    pub(crate) surface_right_reserve: u16,
     /// Fullscreen scales the footer cap with the composer budget. Inline scrollback allows two rows.
     pub(crate) separate_status_line: bool,
     /// A centered dialog owns input while the composer is painted behind it.
@@ -314,7 +317,10 @@ impl super::ChatComposer {
     ) -> u16 {
         let guide_width = width.saturating_sub(crate::ui_consts::FOOTER_INDENT_COLS as u16);
         if self.shortcuts_above_composer(options)
-            && self.footer_mode() == FooterMode::ShortcutOverlay(ShortcutView::Keyboard)
+            && matches!(
+                self.footer_mode(),
+                FooterMode::ShortcutOverlay(ShortcutView::Keyboard(_))
+            )
             && shortcut_overlay::keyboard_fits_width(guide_width)
         {
             // A keyboard diagram needs all its rows. The conversation viewport still bounds it.
@@ -416,6 +422,7 @@ pub(super) struct FooterState {
     pub(super) mode: FooterMode,
     pub(super) hint_override: Option<Vec<(String, String)>>,
     pub(super) flash: Option<FooterFlash>,
+    pub(super) image_submit_blocked: bool,
     pub(super) context_window_percent: Option<i64>,
     pub(super) context_window_used_tokens: Option<i64>,
     pub(super) context_window_hidden: bool,
