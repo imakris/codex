@@ -1,5 +1,8 @@
 //! Exercises sampling through JSON-RPC, including cache identity and cleanup.
 
+#[path = "thread_sample_daybreak.rs"]
+mod daybreak;
+
 use anyhow::Result;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
@@ -139,7 +142,7 @@ fn comparable_request(body: Value) -> Value {
 
 async fn sample(
     client: &mut TestAppServer,
-    params: ThreadSampleParams,
+    params: impl serde::Serialize,
 ) -> Result<ThreadSampleResponse> {
     let id = client
         .send_raw_request("thread/sample", Some(serde_json::to_value(params)?))
@@ -342,6 +345,7 @@ async fn sample_preserves_context_and_keeps_source_unchanged(
                 name: "parent_tool".to_string(),
                 description: "The parent's client-provided tool description.".to_string(),
                 input_schema: json!({"type":"object","properties":{}}),
+                output_schema: None,
                 defer_loading: false,
             })]),
             config: Some(std::collections::HashMap::from([
@@ -654,6 +658,7 @@ async fn sample_in_progress_turn_uses_captured_history(
                 name: "parent_tool".to_string(),
                 description: "Wait for the client.".to_string(),
                 input_schema: json!({"type":"object","properties":{}}),
+                output_schema: None,
                 defer_loading: false,
             })]),
             ..Default::default()

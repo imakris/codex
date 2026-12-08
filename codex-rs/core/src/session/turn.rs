@@ -12,7 +12,6 @@ use crate::client::SamplingOptions;
 use crate::client_common::Prompt;
 use crate::client_common::ResponseEvent;
 use crate::client_common::SamplingStream;
-use crate::compact::AutoCompactionDisabled;
 use crate::compact::run_inline_auto_compact_task;
 use crate::compact_remote_v2::BackgroundCompactionCandidate;
 use crate::compact_remote_v2::run_inline_remote_auto_compact_task as run_inline_remote_auto_compact_task_v2;
@@ -104,15 +103,18 @@ use codex_protocol::config_types::ServiceTier;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result as CodexResult;
+use codex_protocol::items::FunctionCallOutputItem;
 use codex_protocol::items::PlanItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::items::build_hook_prompt_message;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::InputModality;
 use codex_protocol::openai_models::ModelInfo;
+use codex_protocol::protocol::AdditionalContextKind;
 use codex_protocol::protocol::AgentMessageContentDeltaEvent;
 use codex_protocol::protocol::AgentReasoningSectionBreakEvent;
 use codex_protocol::protocol::CodexErrorInfo;
@@ -252,11 +254,7 @@ pub(crate) async fn run_turn(
             Ok(_) => Err(unsupported_uploaded_audio_error()),
         };
     }
-    let auto_compaction_enabled = sess
-        .services
-        .thread_extension_data
-        .get::<AutoCompactionDisabled>()
-        .is_none();
+    let auto_compaction_enabled = sess.allows_auto_compaction();
     let auto_summarization_enabled =
         auto_compaction_enabled && !turn_context.config.features.enabled(Feature::TokenBudget);
     if crate::guardian::is_basic_session_source(&turn_context.session_source) {
@@ -508,7 +506,7 @@ pub(crate) async fn run_turn(
         .await;
     }
 
-    if super::async_compaction::enabled(&turn_context) {
+    if super::async_compaction::enabled(&sess, &turn_context) {
         let token_status = super::context_window::context_window_token_status(
             sess.as_ref(),
             turn_context.as_ref(),
@@ -660,8 +658,7 @@ pub(crate) async fn run_turn(
                 .await;
 
             // Construct the input that we will send to the model.
-            let sampling_request_input = sess
-                .clone_history()
+            let sampling_request_input = SamplingInput::capture(&sess, &turn_context)
                 .instrument(trace_span!("run_turn.prepare_sampling_request_input"))
                 .await;
 
@@ -1212,6 +1209,23 @@ pub(crate) async fn run_hooks_and_record_input_entries(
         && can_record_input(sess)
     {
         record_delivered_additional_context(sess, turn_context, model_info, context).await;
+        // A scheduled turn can get its entire prompt from additional context.
+        // WorldState can truncate long values or skip unchanged ones. Save the
+        // full prompt on each turn so clients can show it alongside the reply
+        // when they reload the conversation.
+        if let Some(source) = sess.services.extensions.context_only_input_source()
+            && let Some(entry) = context.0.get(source)
+            && entry.kind == AdditionalContextKind::Untrusted
+        {
+            let item = TurnItem::FunctionCallOutput(FunctionCallOutputItem {
+                id: Uuid::now_v7().to_string(),
+                name: source.to_owned(),
+                namespace: Some("agent".to_owned()),
+                output: FunctionCallOutputBody::Text(entry.value.clone()),
+            });
+            sess.emit_turn_item_started(turn_context, &item).await;
+            sess.emit_turn_item_completed(turn_context, item).await;
+        }
     }
     let initial_input = initial_input.unwrap_or_default();
     // A forced interrupt can drop the drained batch while a checkpoint is waiting.
@@ -1668,11 +1682,9 @@ async fn build_extension_turn_input_items(
     let environment_accessors = step_context.environments();
     let environments = environment_accessors
         .iter()
-        .enumerate()
-        .map(|(index, (environment, fs))| TurnInputEnvironment {
+        .map(|(environment, fs)| TurnInputEnvironment {
             environment_id: environment.selection.environment_id.clone(),
             cwd: environment.cwd().clone(),
-            is_primary: index == 0,
             fs,
         })
         .collect::<Vec<_>>();
@@ -2119,6 +2131,22 @@ pub(crate) fn build_prompt(
     }
 }
 
+/// Keep each attempt's tool attribution tied to the history that produced it.
+struct SamplingInput {
+    history: crate::context_manager::ContextManager,
+    native_realtime_origin: codex_extension_api::NativeRealtimeOrigin,
+}
+
+impl SamplingInput {
+    async fn capture(session: &Session, turn: &TurnContext) -> Self {
+        let state = session.state.lock().await;
+        Self {
+            history: state.clone_history(),
+            native_realtime_origin: super::InputOrigin::for_tools(turn),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[allow(deprecated)]
 #[instrument(level = "trace",
@@ -2135,7 +2163,7 @@ async fn run_sampling_request(
     turn_store: Arc<codex_extension_api::ExtensionData>,
     turn_diff_tracker: SharedTurnDiffTracker,
     client_session: &mut ModelClientSession,
-    input: crate::context_manager::ContextManager,
+    input: SamplingInput,
     unfinished_plan_id: &mut Option<String>,
     cancellation_token: CancellationToken,
 ) -> CodexResult<(SamplingRequestResult, Vec<String>)> {
@@ -2160,7 +2188,6 @@ async fn run_sampling_request(
         Arc::clone(&step_context),
         turn_diff_tracker,
     );
-    let max_retries = turn_context.provider.info().stream_max_retries();
     let incremental_tools = sess
         .current_window_uses_incremental_tools(&step_context)
         .await;
@@ -2178,23 +2205,25 @@ async fn run_sampling_request(
         // Running code-mode cells can request review while this response is in flight.
         // Keep the latest received ID until response.created replaces it.
         let first_attempt = initial_input.is_some();
-        let history = if let Some(input) = initial_input.take() {
+        let SamplingInput {
+            history,
+            native_realtime_origin,
+        } = if let Some(input) = initial_input.take() {
             input
         } else {
-            sess.clone_history().await
+            SamplingInput::capture(&sess, &turn_context).await
         };
         let input_item_count = history.raw_items().len();
         // A yielded cell retains its issuing attempt, even when the stream retries
         // with the same step extension data.
         let sampling_step_context = Arc::new(StepContext {
             sampled_through_sequence: Some(history.input_sequence()),
+            native_realtime_origin,
             worker_self_stop: (turn_context.multi_agent_version == MultiAgentVersion::V3)
                 .then(Arc::default),
             ..step_context.as_ref().clone()
         });
-        if sampling_step_context.worker_self_stop.is_some() {
-            tool_runtime.step_context = Arc::clone(&sampling_step_context);
-        }
+        tool_runtime.step_context = Arc::clone(&sampling_step_context);
         let mut prompt_input = history
             .for_prompt(
                 &step_context.settings.model_info.input_modalities,
@@ -2308,7 +2337,6 @@ async fn run_sampling_request(
         }
         let retry = handle_response_stream_error(
             &mut retry_state,
-            max_retries,
             err,
             client_session,
             &sess,
@@ -2762,6 +2790,7 @@ pub(super) fn realtime_text_for_event(msg: &EventMsg) -> Option<RealtimeEventTex
         | EventMsg::McpToolCallEnd(_)
         | EventMsg::ElicitationAbandoned(_)
         | EventMsg::NetworkApprovalResolved { .. }
+        | EventMsg::PermissionReplyError { .. }
         | EventMsg::WebSearchBegin(_)
         | EventMsg::WebSearchEnd(_)
         | EventMsg::ExecCommandBegin(_)
@@ -3085,6 +3114,9 @@ async fn handle_assistant_item_done_in_plan_mode(
                 moderation,
             );
             finalized_facts = Some(finalized_turn_item.facts.clone());
+            turn_context
+                .turn_timing_state
+                .remember_sampled_assistant_item(&finalized_turn_item.turn_item);
             emit_turn_item_in_plan_mode(
                 sess,
                 turn_context,
@@ -3302,6 +3334,9 @@ async fn try_run_sampling_request(
         .map(std::string::ToString::to_string)
         .unwrap_or_else(|| "default".to_string());
     let plan_mode = turn_context.mode() == ModeKind::Plan;
+    let sampled_text = turn_context
+        .turn_timing_state
+        .track_sampled_text(&cancellation_token);
     let mut assistant_message_stream_parsers = AssistantMessageStreamParsers::new(plan_mode);
     let mut plan_mode_state =
         plan_mode.then(|| PlanModeStreamState::new(unfinished_plan_id.clone()));
@@ -3463,6 +3498,9 @@ async fn try_run_sampling_request(
                 answer_moderation = None;
                 pending_assessment = None;
                 response_id_for_assessment.clone_from(&response_id);
+                if let Some(sampled_text) = &sampled_text {
+                    sampled_text.set_response_id(response_id.as_deref());
+                }
                 if let Some(response_id) = response_id {
                     turn_context
                         .extension_data
@@ -3700,6 +3738,9 @@ async fn try_run_sampling_request(
                         seeded_parsed = plan_mode.then_some(seeded);
                         seeded_item_id = Some(item_id);
                     }
+                    turn_context
+                        .turn_timing_state
+                        .remember_sampled_assistant_item(&turn_item);
                     if let Some(state) = plan_mode_state.as_mut()
                         && matches!(turn_item, TurnItem::AgentMessage(_))
                     {
@@ -3801,7 +3842,12 @@ async fn try_run_sampling_request(
                 reasoning_removals,
                 end_turn,
             } => {
-                let retry_prompt = resampling.finish_response(end_turn, token_usage.is_some());
+                let retry_prompt = resampling.finish_response(
+                    end_turn,
+                    token_usage.is_some(),
+                    stream.upstream_request_id.as_deref(),
+                    &response_id,
+                );
                 if let Some(accepted) = pending_audio.take() {
                     sess.record_retained_context(
                         codex_history::RetainedContextEvent::AcceptedFileAudio {
@@ -3823,6 +3869,9 @@ async fn try_run_sampling_request(
                             tool_call_ids: std::mem::take(&mut analytics_tool_call_ids),
                         },
                     );
+                if let Some(sampled_text) = &sampled_text {
+                    sampled_text.fill_response_id(&response_id);
+                }
                 flush_assistant_text_segments_all(
                     &sess,
                     &turn_context,
@@ -3873,6 +3922,9 @@ async fn try_run_sampling_request(
                 if let Some(prompt) = retry_prompt {
                     response_completed = false;
                     response_id_for_assessment = None;
+                    if let Some(sampled_text) = &sampled_text {
+                        sampled_text.reset_for_retry();
+                    }
                     pending_assessment = None;
                     includes_reasoning = step_context.settings.model_info.use_responses_lite;
                     stream = match stream_request(prompt).or_cancel(&cancellation_token).await {

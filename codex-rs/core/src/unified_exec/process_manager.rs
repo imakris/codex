@@ -1076,23 +1076,14 @@ impl UnifiedExecProcessManager {
                 } else {
                     return Err(UnifiedExecError::StdinClosed);
                 }
-            } else {
-                match process.write(request.input.as_bytes()).await {
-                    Ok(()) => {
-                        // Give the remote process a brief window to react so that we are
-                        // more likely to capture its output in the poll below.
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    Err(err) => {
-                        if !process.has_exited() {
-                            if matches!(err, UnifiedExecError::ProcessFailed { .. }) {
-                                process.terminate();
-                                self.release_process(process_id, Some(locked_process)).await;
-                            }
-                            return Err(err);
-                        }
-                    }
+            } else if let Err(err) = process.write(request.input.as_bytes()).await
+                && !process.has_exited()
+            {
+                if matches!(err, UnifiedExecError::ProcessFailed { .. }) {
+                    process.terminate();
+                    self.release_process(process_id, Some(locked_process)).await;
                 }
+                return Err(err);
             }
         }
 
@@ -1156,6 +1147,7 @@ impl UnifiedExecProcessManager {
             }
             ProcessStatus::Unknown => {
                 if process.has_exited() {
+                    process.wait_for_graceful_termination().await;
                     (None, process.exit_code(), call_id)
                 } else {
                     return Err(UnifiedExecError::UnknownProcessId { process_id });
@@ -1844,7 +1836,7 @@ impl UnifiedExecProcessManager {
             .map(|(process_id, _, _)| process_id)
     }
 
-    pub(crate) async fn terminate_all_processes(&self) {
+    pub(crate) async fn terminate_all_processes(&self, graceful: bool) {
         let entries: Vec<ProcessEntry> = {
             let mut processes = self.process_store.lock().await;
             let entries: Vec<ProcessEntry> = processes
@@ -1856,10 +1848,15 @@ impl UnifiedExecProcessManager {
             entries
         };
 
-        for entry in entries {
+        futures::future::join_all(entries.into_iter().map(|entry| async move {
             unregister_network_approval_for_entry(&entry);
-            entry.process.terminate();
-        }
+            if graceful {
+                entry.process.terminate_gracefully().await;
+            } else {
+                entry.process.terminate();
+            }
+        }))
+        .await;
     }
 
     pub(crate) async fn resolve_terminal(

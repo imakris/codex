@@ -87,7 +87,7 @@ async fn refreshed_active_reasoning_accepts_later_deltas_and_complete_summary() 
             }
         }
         let mut snapshot = channel.store.lock().await.snapshot();
-        app.thread_event_channels.insert(thread_id, channel);
+        app.threads.thread_event_channels.insert(thread_id, channel);
         if refreshed_item_is_partial {
             turn.items
                 .push(ThreadItem::untimed(ThreadItemPayload::Reasoning {
@@ -134,7 +134,7 @@ async fn refreshed_active_reasoning_accepts_later_deltas_and_complete_summary() 
                     ],
                     content: Vec::new(),
                 }, /*started_at_ms*/ None, /*completed_at_ms*/ 0));
-        let store = &app.thread_event_channels[&thread_id].store;
+        let store = &app.threads.thread_event_channels[&thread_id].store;
         store.lock().await.push_notification_ref(&completed);
         assert!(
             store
@@ -306,6 +306,7 @@ fn evicted_voice_delegation_marker_still_suppresses_private_replay() {
     let mut resumed = ThreadEventStore::new(/*capacity*/ 1);
     resumed.set_turns(vec![Turn {
         id: "voice-turn".into(),
+        client_turn_id: None,
         root_turn_id: None,
         items: vec![ThreadItem::untimed(voice_request)],
         items_view: codex_app_server_protocol::TurnItemsView::Summary,
@@ -348,6 +349,7 @@ fn saved_voice_turn_suppresses_reasoning_without_hiding_typed_reasoning() {
     };
     let turn = |id: &str, items| Turn {
         id: id.into(),
+        client_turn_id: None,
         root_turn_id: None,
         items,
         items_view: codex_app_server_protocol::TurnItemsView::Full,
@@ -401,6 +403,7 @@ fn snapshot_keeps_typed_output_before_voice_handoff_in_the_same_turn() {
     let mut store = ThreadEventStore::new(/*capacity*/ 8);
     store.set_turns(vec![Turn {
         id: "shared".into(),
+        client_turn_id: None,
         root_turn_id: None,
         items: vec![
             ThreadItem::untimed(typed.clone()),
@@ -599,7 +602,7 @@ async fn voice_handoff_replay_keeps_public_reasoning_and_hides_private_reasoning
     let mut app = make_test_app().await;
     let (widget, _sender, mut events, _ops) =
         crate::chatwidget::tests::make_chatwidget_manual_with_sender().await;
-    app.active_thread_id = Some(thread_id);
+    app.bind_thread_view(Some(thread_id));
     app.replace_chat_widget(widget);
     app.replay_thread_snapshot(snapshot, /*resume_restored_queue*/ false);
     app.chat_widget.handle_server_notification(
@@ -937,4 +940,76 @@ async fn misalignment_replay_blocks_when_turn_start_was_evicted() {
             assert!(render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("Chat stopped"));
         }
     }
+}
+
+#[tokio::test]
+async fn foreground_events_keep_arrival_order_beyond_the_replay_capacity() -> Result<()> {
+    let mut app = make_test_app().await;
+    let thread_id = ThreadId::new();
+    app.threads
+        .thread_event_channels
+        .insert(thread_id, ThreadEventChannel::new(/*capacity*/ 1));
+    app.bind_thread_view(Some(thread_id));
+    let expected = ["first", "second", "third"];
+    for delta in expected {
+        app.enqueue_thread_notification(
+            thread_id,
+            agent_message_delta_notification(thread_id, "turn", "item", delta),
+        )
+        .await?;
+    }
+
+    let mut received = Vec::new();
+    while let Some(event) = app.pop_active_thread_event() {
+        let ThreadBufferedEvent::Notification(notification) = event else {
+            panic!("expected notification");
+        };
+        let ServerNotification::AgentMessageDelta(message) = *notification else {
+            panic!("expected message delta");
+        };
+        received.push(message.delta);
+    }
+    assert_eq!(received, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn active_history_batch_is_delivered_without_replay_buffering() -> Result<()> {
+    let mut app = make_test_app().await;
+    let thread_id = ThreadId::new();
+    app.threads
+        .thread_event_channels
+        .insert(thread_id, ThreadEventChannel::new(/*capacity*/ 4));
+    app.bind_thread_view(Some(thread_id));
+
+    let cursor = codex_message_history::HistoryBatchCursor::new(/*end_offset*/ 1);
+    let event = HistoryLookupResponse::Batch {
+        cursor,
+        log_id: 1,
+        entries: vec![HistoryBatchEntryResponse {
+            offset: 1,
+            entry: Some("history entry".to_string()),
+        }],
+        next_older_cursor: Some(codex_message_history::HistoryBatchCursor::new(
+            /*end_offset*/ 0,
+        )),
+    };
+    app.enqueue_thread_history_entry_response(thread_id, event.clone())
+        .await?;
+
+    let channel = app
+        .threads
+        .thread_event_channels
+        .get_mut(&thread_id)
+        .expect("missing thread channel");
+    assert!(channel.store.lock().await.buffer.is_empty());
+    let delivered = app
+        .pop_active_thread_event()
+        .expect("missing history batch");
+    let ThreadBufferedEvent::HistoryEntryResponse(delivered) = delivered else {
+        panic!("expected history batch response");
+    };
+    assert_eq!(delivered, event);
+
+    Ok(())
 }

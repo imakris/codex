@@ -53,13 +53,13 @@ use codex_app_server_protocol::ThreadStartedNotification;
 use codex_app_server_protocol::ThreadStatus;
 use codex_app_server_protocol::ThreadStatusChangedNotification;
 use codex_app_server_protocol::ThreadTurnsListParams;
-use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::ThreadUnsubscribeParams;
 use codex_app_server_protocol::ThreadUnsubscribeResponse;
 use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnStatus;
+use codex_app_server_protocol::TurnsPage;
 use codex_app_server_protocol::UserInput;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_core::config::ConfigBuilder;
@@ -1329,6 +1329,7 @@ async fn thread_fork_can_cut_before_unfinished_stored_turn() -> Result<()> {
         &RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
             turn_attribution: None,
             turn_id: unfinished_turn_id.to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             trace_id: None,
             started_at: None,
@@ -1609,6 +1610,7 @@ async fn thread_fork_creates_reference_backed_paginated_thread() -> Result<()> {
         RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
             turn_attribution: None,
             turn_id: "turn-1".to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             trace_id: None,
             started_at: Some(10),
@@ -1618,6 +1620,7 @@ async fn thread_fork_creates_reference_backed_paginated_thread() -> Result<()> {
         RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
             root_turn_id: None,
             turn_id: "turn-1".to_string(),
+            client_turn_id: None,
             last_agent_message: None,
             error: None,
             started_at: Some(10),
@@ -1992,6 +1995,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
         &RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
             turn_attribution: None,
             turn_id: "active-turn".to_string(),
+            client_turn_id: None,
             root_turn_id: Some("causal-root".to_string()),
             trace_id: None,
             started_at: Some(10),
@@ -2109,6 +2113,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
         &RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
             root_turn_id: None,
             turn_id: "active-turn".to_string(),
+            client_turn_id: None,
             last_agent_message: None,
             error: None,
             started_at: Some(10),
@@ -2166,7 +2171,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
         })
     }));
 
-    let ThreadTurnsListResponse { data: turns, .. } = mcp
+    let TurnsPage { data: turns, .. } = mcp
         .request(|request_id| ClientRequest::ThreadTurnsList {
             request_id,
             params: ThreadTurnsListParams {
@@ -2221,7 +2226,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
     assert_eq!(search.data.len(), 1);
     assert_eq!(search.data[0].item_id, "before-fork");
     assert!(search.next_cursor.is_none());
-    let searched_turns: ThreadTurnsListResponse = mcp
+    let searched_turns: TurnsPage = mcp
         .request(|request_id| ClientRequest::ThreadTurnsList {
             request_id,
             params: ThreadTurnsListParams {
@@ -2248,7 +2253,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
             },
         })
         .await?;
-    let ThreadTurnsListResponse {
+    let TurnsPage {
         data: nested_turns, ..
     } = mcp
         .request(|request_id| ClientRequest::ThreadTurnsList {
@@ -2903,6 +2908,7 @@ async fn inheriting_fork_preserves_parent_config(history_mode: ThreadHistoryMode
                 name: "parent_tool".into(),
                 description: "The parent's client-provided tool description.".into(),
                 input_schema: json!({"type": "object", "properties": {}}),
+                output_schema: None,
                 defer_loading: false,
             })]),
             ..Default::default()

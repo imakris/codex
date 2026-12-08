@@ -22,6 +22,7 @@ REQUIRED_TESTS = [
     "chatwidget::tests::status_and_layout::ambient_pet_preserves_stream_width_and_reserves_composer_text_width",
     "chatwidget::tests::status_and_layout::ambient_pet_reclaims_footer_width_only_outside_sprite_rows",
     "chatwidget::tests::status_and_layout::ambient_pet_fits_beside_short_and_multiline_composers",
+    "chatwidget::tests::status_and_layout::ambient_pet_fits_beside_expanded_questions",
     "chatwidget::tests::status_and_layout::ambient_pet_hides_when_the_composer_viewport_cannot_fit_it",
     "chatwidget::tests::status_and_layout::ambient_pet_hides_notification_text_overlay",
     "bottom_pane::chat_composer::footer_state::tests::ambient_pet_footer_width_keeps_status_input_and_cursor_aligned",
@@ -50,6 +51,10 @@ TEST_FILTER = " | ".join([
     *(f"test(={name})" for name in REQUIRED_TESTS),
     "test(bottom_pane::async_questions::)",
     "test(bottom_pane::question_tests::)",
+    # These isolated terminal tests are compiled only on Unix.
+    "test(=tui::owned_screen_tests::owned_screen_resize_preserves_text_under_the_previous_sixel_pet)",
+    "test(=tui::owned_screen_tests::owned_screen_editor_return_after_resize_preserves_text_under_the_previous_sixel_pet)",
+    "test(=tui::owned_screen_tests::synchronized_owned_screen_resize_preserves_text_under_the_previous_sixel_pet)",
 ])
 
 

@@ -10,6 +10,12 @@ impl App {
     pub(super) fn handle_widget_key_action(&mut self, tui: &mut tui::Tui, action: KeyEventAction) {
         match action {
             KeyEventAction::None => {}
+            KeyEventAction::DotSubmitted => {
+                if self.dot_composer_focused() {
+                    self.close_dot_exchange(tui);
+                    self.transcript_view.jump_to_latest();
+                }
+            }
             KeyEventAction::CopyLastResponse(text) => {
                 let result = tui
                     .clipboard
@@ -59,10 +65,13 @@ impl App {
     }
 
     pub(super) fn finish_clipboard(&mut self, tui: &mut tui::Tui, event: &TuiEvent) {
-        self.chat_widget
+        self.thread_views
+            .current_mut()
+            .chat_widget
             .finish_image_paste(event, self.overlay.is_none());
         let current = tui.is_owned_screen() && self.overlay.is_none();
         let composer_visible = current;
+        let composer_visible = composer_visible || self.dot_composer_focused();
         if let Some(completion) = tui.clipboard.poll() {
             if let Some(characters) = self
                 .chat_widget
@@ -81,7 +90,7 @@ impl App {
                 .conversation_frame
                 .side_pane()
                 .map(|panes| panes.passive_thread);
-            for (id, companion) in &mut self.side_companions {
+            for (id, companion) in &mut self.threads.side_companions {
                 let visible = current && passive == Some(*id);
                 if companion
                     .view
@@ -93,12 +102,15 @@ impl App {
             }
             let parent = self.sidebar_parent();
             let panel_visible = current && self.conversation_frame.panel_area().is_some();
-            for (owner, pane) in &mut self.sidebars {
+            for (owner, pane) in &mut self.threads.sidebars {
                 pane.finish_document_copy(completion, panel_visible && parent == *owner);
             }
-            let follow =
-                self.transcript_view
-                    .finish_copy(&self.transcript_cells, completion, current);
+            let thread_view = self.thread_views.current_mut();
+            let follow = thread_view.transcript_view.finish_copy(
+                &thread_view.transcript_cells,
+                completion,
+                current,
+            );
             let pending_exit_key = if current {
                 self.backtrack
                     .finish_pending_select_exit_key(completion.0, /*select_mode_closed*/ true)
@@ -119,10 +131,10 @@ impl App {
         }
         if !current || reset {
             self.transcript_view.cancel_primary();
-            for companion in self.side_companions.values_mut() {
+            for companion in self.threads.side_companions.values_mut() {
                 companion.view.cancel_primary();
             }
-            for pane in self.sidebars.values_mut() {
+            for pane in self.threads.sidebars.values_mut() {
                 pane.cancel_hidden_document_primary(/*visible*/ false);
             }
             self.chat_widget

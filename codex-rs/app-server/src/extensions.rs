@@ -72,6 +72,7 @@ pub(crate) fn thread_extensions(
         turn_start_admission,
     } = dependencies;
     let mut builder = ExtensionRegistryBuilder::<Config>::with_event_sink(Arc::clone(&event_sink));
+    builder.context_only_input_source("automation_run");
     builder.thread_lifecycle_contributor(Arc::new(thread_state_manager));
     if config
         .features
@@ -97,6 +98,9 @@ pub(crate) fn thread_extensions(
             goal_service,
             |config: &Config| GoalExtensionConfig {
                 enabled: config.features.enabled(codex_features::Feature::Goals),
+                deferred: config
+                    .features
+                    .enabled(codex_features::Feature::DeferGoalTools),
                 max_goal_token_budget: config.max_goal_token_budget,
             },
         );

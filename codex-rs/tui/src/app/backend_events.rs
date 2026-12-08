@@ -10,6 +10,7 @@ use crate::backend_id::BackendId;
 use crate::chatwidget::ThreadInputState;
 use codex_app_server_client::AppServerEvent;
 use codex_app_server_protocol::ServerNotification;
+use codex_app_server_protocol::ThreadItemPayload;
 use codex_protocol::ThreadId;
 use std::collections::HashMap;
 
@@ -25,6 +26,9 @@ impl App {
             if event.backend_id != app_server.backend_id() {
                 return;
             }
+            self.threads
+                .observe_parked_event(event.backend_id, &event.event)
+                .await;
             if let AppServerEvent::CloudInventoryChanged(lifecycle) = &event.event {
                 self.invalidate_cloud_inventory(app_server, lifecycle.as_deref());
                 return;
@@ -35,6 +39,7 @@ impl App {
             };
             if let Some(ServerNotification::ServerRequestResolved(resolved)) = notification
                 && let Some(task) = self
+                    .threads
                     .dynamic_tool_tasks
                     .remove(&(event.backend_id, resolved.request_id.clone()))
                 && let Some(job) = task.task
@@ -59,6 +64,7 @@ impl App {
                 self.cancel_agents_overview_refresh(event.backend_id);
                 self.reset_agents_overview_discovery(event.backend_id);
             }
+            let mut startup_restored = false;
             if let Some(notification) = notification
                 && let ServerNotificationThreadTarget::Thread(thread_id) =
                     server_notification_thread_target(notification)
@@ -66,14 +72,18 @@ impl App {
                 if self.backend_registry.owner(thread_id) == Some(event.backend_id)
                     && let ServerNotification::ServerRequestResolved(resolved) = notification
                 {
-                    if let Some(requests) =
-                        self.agents_overview.dispatched_requests.get_mut(&thread_id)
+                    if let Some(requests) = self
+                        .threads
+                        .overview
+                        .dispatched_requests
+                        .get_mut(&thread_id)
                     {
                         requests.retain(|request| request.request.id() != &resolved.request_id);
                     }
-                    self.pending_app_server_requests
+                    self.threads
+                        .pending_app_server_requests
                         .resolve_notification(&resolved.thread_id, &resolved.request_id);
-                    if let Some(channel) = self.thread_event_channels.get(&thread_id) {
+                    if let Some(channel) = self.threads.thread_event_channels.get(&thread_id) {
                         channel
                             .store
                             .lock()
@@ -83,7 +93,8 @@ impl App {
                     self.repaint_agents_overview();
                 }
                 if self.backend_registry.owner(thread_id) == Some(event.backend_id)
-                    && let Some((_, sender)) = self.temporary_structured_requests.get(&thread_id)
+                    && let Some((_, sender)) =
+                        self.threads.temporary_structured_requests.get(&thread_id)
                     && matches!(
                         notification,
                         ServerNotification::ItemCompleted(_) | ServerNotification::TurnCompleted(_)
@@ -100,11 +111,30 @@ impl App {
                 ) {
                     parked_inputs.remove(&thread_id);
                 }
-                if lifecycle_changed
-                    && self.backend_registry.owner(thread_id) == Some(event.backend_id)
-                {
-                    self.track_agents_overview_notification(notification);
-                    self.repaint_agents_overview();
+                if self.backend_registry.owner(thread_id) == Some(event.backend_id) {
+                    if let ServerNotification::ItemCompleted(item) = notification
+                        && let ThreadItemPayload::UserMessage {
+                            client_id: Some(client_id),
+                            ..
+                        } = &item.item.payload
+                        && let Some(input) = parked_inputs.get_mut(&thread_id)
+                    {
+                        input.reconcile_confirmed_messages(std::slice::from_ref(client_id));
+                    }
+                    if lifecycle_changed
+                        || self.threads.overview.is_unused_startup(thread_id)
+                        || matches!(
+                            notification,
+                            ServerNotification::ThreadStatusChanged(_)
+                                | ServerNotification::ThreadReadStateChanged(_)
+                        )
+                    {
+                        startup_restored = self.track_agents_overview_notification(notification);
+                        self.repaint_agents_overview();
+                    }
+                    if let ServerNotification::ThreadStatusChanged(status) = notification {
+                        let _ = self.dynamic_tool_status_updates.send(status.clone());
+                    }
                 }
                 if let ServerNotification::ThreadSettingsUpdated(settings) = notification
                     && self.backend_registry.owner(thread_id) == Some(event.backend_id)
@@ -119,7 +149,7 @@ impl App {
                     self.deliver_background_voice_notification(thread_id, notification);
                 }
             }
-            if lifecycle_changed {
+            if lifecycle_changed || startup_restored {
                 self.refresh_changed_agents_overview_threads(app_server);
             } else if inventory_invalidated
                 && self.overview_selected_index().is_some()
@@ -153,7 +183,7 @@ impl App {
         {
             self.track_agents_overview_notification(notification);
             self.repaint_agents_overview();
-            if status_changed && matches!(self.agents_overview.threads.get(&id), Some(Some(_))) {
+            if status_changed && matches!(self.threads.overview.threads.get(&id), Some(Some(_))) {
                 return;
             }
         }

@@ -7,6 +7,15 @@ use crate::history_cell::ForkedThreadHistoryCell;
 use crate::style::accent_color;
 
 impl ChatWidget {
+    /// Voice transcripts, renames and goals can save a thread without a live turn.
+    pub(crate) fn has_persistable_activity(&self) -> bool {
+        self.is_agent_turn_running()
+            || self.last_turn_id().is_some()
+            || self.may_receive_realtime_transcripts()
+            || self.thread_name.is_some()
+            || self.current_goal_status.is_some()
+    }
+
     pub(crate) fn accept_startup_approval_policy(
         &mut self,
         app_policy: &mut Constrained<codex_protocol::protocol::AskForApproval>,
@@ -150,8 +159,8 @@ impl ChatWidget {
         self.update_collaboration_mode_indicator();
         self.forked_from = session.forked_from_id;
         self.current_rollout_path = session.rollout_path.clone();
-        self.primary_environment_cwd
-            .clone_from(&session.primary_environment_cwd);
+        self.default_environment_cwd
+            .clone_from(&session.default_environment_cwd);
         self.current_cwd = session.cwd.clone();
         if let Ok(native_cwd) = session.cwd.to_abs_path() {
             self.config.cwd = native_cwd;
@@ -282,7 +291,10 @@ impl ChatWidget {
             self.bump_active_cell_revision();
         }
         // Emit notices after replacing or removing the placeholder header.
-        if self.daybreak_enabled && previous_thread_id != self.thread_id {
+        if previous_thread_id != self.thread_id
+            && !matches!(display, SessionConfiguredDisplay::SideConversation)
+            && self.daybreak_enabled_for_model(self.current_model())
+        {
             self.add_info_message("Daybreak is on for new turns.".into(), /*hint*/ None);
         }
         self.transcript.committed_turn_response = None;
