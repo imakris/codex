@@ -84,6 +84,10 @@ impl ChatWidget {
         self.bottom_pane.agents_navigation_key_available()
     }
 
+    pub(crate) fn cancel_vim_count(&mut self) {
+        self.bottom_pane.cancel_vim_count();
+    }
+
     pub(crate) fn keymap_contexts(&self) -> crate::keymap::KeymapContextSet {
         let mut contexts = self.bottom_pane.keymap_contexts();
         if let Some((cycle, choose_environment)) = self.visible_new_backend_control() {
@@ -586,6 +590,13 @@ impl ChatWidget {
         self.bottom_pane.no_modal_or_popup_active()
     }
 
+    pub(crate) fn complete_deferred_mention(&mut self) {
+        if !self.is_read_only_view() {
+            self.bottom_pane.complete_deferred_mention();
+            self.request_redraw();
+        }
+    }
+
     pub(crate) fn completion_can_yield_focus(&self) -> bool {
         self.bottom_pane.completion_can_yield_focus()
     }
@@ -712,6 +723,9 @@ impl ChatWidget {
         if (self.is_read_only_view() || self.has_provider_error())
             && !self.bottom_pane.has_active_view()
         {
+            return;
+        }
+        if self.cloud_submission_freezes_composer() {
             return;
         }
         if !self.startup_submission_has_protected_input() {

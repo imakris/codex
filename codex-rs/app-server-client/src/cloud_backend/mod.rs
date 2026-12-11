@@ -1,16 +1,23 @@
-//! Adapts native Cloud requests, the foreground reply stream and other running turns.
+//! Adapts native Cloud requests, the foreground reply stream and subscribed background threads.
 //! A replacement becomes active only after its native attachment opens successfully.
 //! Loaded-thread queries report reply attachments, not retained resume metadata.
 
+mod account_plugins;
+use account_plugins::AccountPluginCatalog;
 mod auth;
 mod cloud_project;
 mod events;
 mod idle;
+mod model_defaults;
 mod parked;
+mod preview;
+pub(crate) use preview::read_preview;
 mod requests;
 pub(crate) use requests::list_turns;
+pub(crate) use requests::selected_builtin_skills;
 pub(crate) use requests::use_paginated_history;
 mod thread_title;
+mod visible;
 
 use crate::AppServerClient;
 use crate::AppServerEvent;
@@ -35,6 +42,7 @@ use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
+pub(crate) use auth::CloudPluginCatalog;
 pub use auth::connect_cli;
 pub use auth::validate_cli_config;
 pub use cloud_project::project_from_local_cwd;
@@ -66,7 +74,7 @@ struct PreflightRejection(&'static str);
 #[error("Cloud stream is not connected. Reopen the conversation before sending.")]
 struct MissingReplyAttachment;
 
-/// Local rejection when recovery history no longer belongs to the bound sign-in.
+/// Local rejection when a Cloud operation no longer belongs to the bound sign-in.
 /// This carries no credentials and never enters the app-server wire envelope.
 #[derive(Debug, thiserror::Error)]
 #[error("{}", idle::SIGN_IN_AGAIN)]
@@ -74,6 +82,7 @@ pub struct CloudRecoverySignInChanged;
 
 struct Attachment {
     turn: Option<RunningTurn>,
+    settings_changed_at: Option<tokio::time::Instant>,
     identified: Vec<oneshot::Sender<String>>,
     thread_id: String,
     stream: ReplyStream,
@@ -98,6 +107,9 @@ enum RestoredTurn {
 
 #[derive(Default)]
 struct Replies {
+    plugin_catalog: Option<Arc<CloudPluginCatalog>>,
+    visible: tokio::sync::watch::Sender<std::collections::HashSet<String>>,
+    settings_read_at: Option<tokio::time::Instant>,
     catching_up: bool,
     restored_turn: Option<RestoredTurn>,
     probe_suspended: bool,
@@ -424,6 +436,11 @@ impl Replies {
         }
         self.stream_losses.supersede(id);
         self.park_outgoing(checking);
+        if let Some(idle) = self.active.take()
+            && idle.thread_id != id
+        {
+            self.notify_released(idle.thread_id, output);
+        }
         self.latest_status = None;
     }
 
@@ -439,6 +456,9 @@ impl Replies {
             turn: restored_turn_id.as_ref().map(|id| RunningTurn {
                 turn_id: Some(id.clone()),
             }),
+            // A new stream may have missed updates between the settings read and Attach.
+            // Require a settings read under observation before using its cached settings.
+            settings_changed_at: Some(tokio::time::Instant::now()),
             identified: Vec::new(),
             thread_id: id.to_owned(),
             stream,
@@ -509,22 +529,31 @@ fn activation_stream_error(_: Option<cloud::Error>) -> color_eyre::Report {
 /// Opens an app-server client backed by the authenticated native Cloud client.
 fn start_worker(
     client: cloud::Client,
-    login: idle::Login,
+    plugins: CloudPluginCatalog,
     account: protocol::GetAccountResponse,
     title_client: Option<CloudTitleClient>,
+    user_config_files: Vec<std::path::PathBuf>,
 ) -> AppServerClient {
-    let (app_client, commands, output) =
-        CloudClient::channel_with_native(/*capacity*/ 32, Some(client.clone()), title_client);
+    let login = Arc::clone(&plugins.login);
+    let (app_client, commands, output) = CloudClient::channel_with_native(
+        /*capacity*/ 32,
+        Some(client.clone()),
+        title_client,
+        Some(plugins),
+    );
     let client = Arc::new(client);
     let mut requests = requests::Requests {
         client: Arc::clone(&client),
         account,
+        user_config_files,
         loaded: None,
         warned_partial_history: None,
     };
     let handle = app_client.request_handle();
     let mut replies = Replies {
+        plugin_catalog: handle.plugin_catalog,
         attached: handle.attached,
+        visible: handle.visible.unwrap_or_default(),
         idle: Some(idle::Recovery::new(handle.reconnect, client, login)),
         stream_losses: app_client.stream_losses.clone(),
         ..Default::default()
@@ -551,8 +580,24 @@ async fn run_worker_with_prepared(
     output: &mpsc::UnboundedSender<AppServerEvent>,
     mut prepared: Option<PreparedResume>,
 ) {
+    let mut visibility = replies.visible.subscribe();
+    let mut previous = std::collections::HashSet::new();
+    visibility.mark_changed();
     loop {
         let mut command = tokio::select! {
+            _ = visibility.changed() => {
+                let visible = visibility.borrow_and_update();
+                // A manual resume can predate its Attach. Invalidate that view as
+                // soon as it becomes visible so selection has fresh settings.
+                for stream in replies.active.iter().chain(replies.parked.iter().map(|reply| &reply.attachment)) {
+                    let id = &stream.thread_id;
+                    if visible.contains(id) && !previous.contains(id) && stream.settings_changed_at.is_some() {
+                        replies.notify_released(id.clone(), output);
+                    }
+                }
+                previous.clone_from(&visible);
+                continue;
+            }
             _ = output.closed() => return,
             () = replies.next_event(output) => continue,
             command = commands.recv() => match command { Some(command) => command, None => return },
@@ -584,8 +629,18 @@ async fn run_worker_with_prepared(
         if is_thread_start && command.response.is_closed() {
             continue;
         }
+        // A picker miss can fall through to a fresh resume on the same pinned client.
+        if (selects_attachment && !is_thread_start)
+            || matches!(command.operation, CloudOperation::SelectLoadedThread(_))
+        {
+            let Some(allowed) = replies.authorize(requests, command.response, output).await else {
+                continue;
+            };
+            command.response = allowed;
+        }
         // A deliberate selection owns the next attachment, even if its handshake fails.
         let canceled = if selects_attachment {
+            replies.settings_read_at = Some(tokio::time::Instant::now());
             let previous = prepared
                 .take()
                 .and_then(|candidate| candidate.canceled_recovery);
@@ -601,6 +656,14 @@ async fn run_worker_with_prepared(
             CloudOperation::Shutdown => {
                 let _ = command.response.send(Ok(Ok(Value::Null)));
                 return;
+            }
+            CloudOperation::SelectLoadedThread(id) => {
+                if prepared.is_some() {
+                    let _ = command.response.send(Ok(Ok(Value::Bool(false))));
+                } else {
+                    replies.select_loaded_thread(&id, requests, output, command.response);
+                }
+                continue;
             }
             CloudOperation::ThreadNameSaved(params) => {
                 replies.thread_name_saved(requests, params, output);
@@ -703,6 +766,7 @@ async fn run_worker_with_prepared(
                 let login = Arc::clone(&recovery.login);
                 let params = protocol::ThreadTurnsListParams {
                     thread_id,
+                    defer_images: false,
                     cursor,
                     limit: Some(5),
                     sort_direction: Some(protocol::SortDirection::Desc),
@@ -809,7 +873,7 @@ async fn run_worker_with_prepared(
                         continue;
                     }
                     result = async {
-                        let read = handle_request(request, mode, environment, requests, replies, output);
+                        let read = handle_request(request, mode, environment, command.download, requests, replies, output);
                         match login {
                             Some((login, timeout)) => read_recovery_history(&login, timeout, read).await,
                             None => Ok(request_result(read.await)),
@@ -954,7 +1018,7 @@ async fn prepare_thread_resume(
         _ = ready.closed() => return None,
         prepared = async {
             let response = replies.while_listening(
-                requests.handle(request, cloud::SubmissionMode::StartIfIdle, /*environment*/ None, output),
+                requests.handle(request, cloud::SubmissionMode::StartIfIdle, /*environment*/ None, Vec::new(), output),
                 output,
             ).await?;
             let requests::Response::Attach(settings) = response else {
@@ -963,8 +1027,8 @@ async fn prepare_thread_resume(
             let value = serde_json::to_value(&settings)?;
             let id = &settings.thread.id;
             let reservation = Arc::new(());
-            let opened = if let Some(reply) = replies.parked.iter_mut().find(|reply| &reply.attachment.thread_id == id) {
-                reply.reservation = Arc::downgrade(&reservation);
+            let opened = if let Some((index, _)) = replies.connected_parked(id, output) {
+                replies.parked[index].reservation = Arc::downgrade(&reservation);
                 None
             } else {
                 replies.open_attachment(id, requests.client.attach(id), output).await?
@@ -1001,11 +1065,18 @@ async fn advance_prepared_resume(
     if let Some(crate::CloudCommand {
         operation,
         mut response,
+        ..
     }) = command.filter(|command| !command.response.is_closed())
     {
         let id = &candidate.settings.thread.id;
         match operation {
             CloudOperation::CommitPreparedResume => {
+                let Some(response) = replies.authorize(requests, response, output).await else {
+                    if let Some(id) = candidate.canceled_recovery {
+                        replies.report_loss(&id, /*reason*/ None, output);
+                    }
+                    return None;
+                };
                 let ready = match candidate.opened {
                     Some((mut stream, first)) => check_prepared_stream(&mut stream, first.as_ref())
                         .map(|()| Some((stream, first)))
@@ -1076,7 +1147,7 @@ async fn advance_prepared_resume(
                     _ = response.closed() => None,
                     _ = output.closed() => None,
                     page = replies.while_listening(
-                        requests.handle(*request, cloud::SubmissionMode::StartIfIdle, /*environment*/ None, &warning_output),
+                        requests.handle(*request, cloud::SubmissionMode::StartIfIdle, /*environment*/ None, Vec::new(), &warning_output),
                         output,
                     ) => Some(page),
                 };
@@ -1110,6 +1181,7 @@ async fn handle_request(
     request: protocol::ClientRequest,
     mode: cloud::SubmissionMode,
     environment: Option<cloud::EnvironmentSelection>,
+    download: Option<crate::cloud::SkillDownload>,
     requests: &mut requests::Requests,
     replies: &mut Replies,
     output: &mpsc::UnboundedSender<AppServerEvent>,
@@ -1134,7 +1206,7 @@ async fn handle_request(
         return requests.read_thread(
             params,
             status,
-            parked.and_then(|reply| reply.thread.as_ref()),
+            parked.and_then(|reply| reply.settings.as_ref().map(|settings| &settings.thread)),
         );
     }
     if let protocol::ClientRequest::ThreadUnsubscribe { params, .. } = &request {
@@ -1158,8 +1230,21 @@ async fn handle_request(
         };
         return Ok(serde_json::json!({ "status": status }));
     }
+    let mut skill_files = Vec::new();
     let selected_mutation = match &request {
         protocol::ClientRequest::TurnStart { params, .. } => {
+            if let Some(mut download) = download {
+                let catalog = replies.plugin_catalog.clone().ok_or(PreflightRejection(
+                    "Reopen Cloud to load the selected ChatGPT skill.",
+                ))?;
+                let selected = std::mem::take(&mut download.selected);
+                let files = Box::pin(catalog.builtin_skill_files(&selected));
+                let canceled = PreflightRejection("Skill download canceled. Prompt not sent.");
+                skill_files = download
+                    .run(replies.while_listening(files, output))
+                    .await
+                    .ok_or(canceled)??;
+            }
             replies.admit_turn(&params.thread_id, output)?;
             true
         }
@@ -1178,7 +1263,7 @@ async fn handle_request(
         replies.admission_completions = Some(Default::default());
     }
     let response = {
-        let handling = requests.handle(request, mode, environment, output);
+        let handling = requests.handle(request, mode, environment, skill_files, output);
         tokio::pin!(handling);
         let immediate = if selected_mutation && let Some(recovery) = &mut replies.idle {
             // Local admission validation finishes before the RPC yields. Poll without
@@ -1323,6 +1408,7 @@ fn forward(
                     ),
                 ),
                 Some(cloud::InventoryChange::Refresh) => None,
+                Some(cloud::InventoryChange::SettingsUpdated(_)) => return,
                 None => return,
             };
             let _ = output.send(AppServerEvent::CloudInventoryChanged(lifecycle.map(Box::new)));

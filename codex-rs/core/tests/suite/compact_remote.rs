@@ -988,6 +988,13 @@ async fn remote_compact_v2_budgets_persisted_file_audio_atomically(
     let builder = test_codex()
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(|config| {
+            // This scenario isolates the retained token budget from the Responses byte limit.
+            config.model_provider.name = "Test compaction provider".into();
+            config
+                .model_provider
+                .capabilities
+                .get_or_insert_default()
+                .remote_compaction = Some(codex_model_provider_info::RemoteCompactionSupport::V2);
             config
                 .features
                 .set_enabled(Feature::CompactionImageBudget, /*enabled*/ false)
@@ -1987,7 +1994,7 @@ async fn remote_mid_turn_compact_v2_sends_turn_state_over_websocket() -> Result<
         .with_config(|config| {
             config.model_auto_compact_token_limit = Some(200);
         });
-    let test = builder.build_with_websocket_server(&server).await?;
+    let test = builder.build_with_prewarmed_websocket(&server).await?;
 
     // Phase 1: startup prewarm stays empty, then WebSocket sampling mints state and schedules
     // inline v2 compaction.

@@ -218,12 +218,16 @@ impl ThreadEventStore {
     }
 
     pub(super) fn rebase_buffer_after_session_refresh(&mut self) {
+        self.rebase_buffer(Self::event_survives_session_refresh);
+    }
+
+    pub(super) fn rebase_buffer(&mut self, keep: impl FnMut(&mut ThreadBufferedEvent) -> bool) {
         self.buffer_truncated = false;
         let tail = self
             .attachment_prefix
             .take()
             .map(|prefix| self.buffer.split_off(prefix.min(self.buffer.len())));
-        self.buffer.retain_mut(Self::event_survives_session_refresh);
+        self.buffer.retain_mut(keep);
         self.buffered_agent_message_delta_bytes = 0;
         if let Some(tail) = tail {
             // Status broadcasts can predate the subscription. Only replay the latest
@@ -442,6 +446,14 @@ impl ThreadEventStore {
     }
 
     pub(super) fn push_request(&mut self, request: ServerRequest) {
+        // Returning to a tree restores reply handles even if the original store
+        // still holds the unanswered prompt.
+        if self.pending_interactive_replay.should_replay_snapshot_request(&request)
+            && self.buffer.iter().any(|event|
+                matches!(event, ThreadBufferedEvent::Request(pending) if **pending == request))
+        {
+            return;
+        }
         self.pending_interactive_replay
             .note_server_request(&request);
         self.push_buffered_event(ThreadBufferedEvent::Request(Box::new(request)));
@@ -486,11 +498,16 @@ impl ThreadEventStore {
 
     /// A continuous attachment's snapshot ends exactly where the unread events
     /// begin. A new history page may be ahead of or behind that boundary.
+    pub(super) fn can_resume_parked_turn(&mut self, session: &ThreadSessionState) -> bool {
+        self.poll_cloud_turn();
+        !session.read_only_history && !self.buffer_truncated && self.active_turn_id().is_some()
+    }
+
     pub(super) fn resume_parked_turn(
         &mut self,
         session: &ThreadSessionState,
     ) -> Option<ThreadEventSnapshot> {
-        if session.read_only_history || self.buffer_truncated || self.active_turn_id().is_none() {
+        if !self.can_resume_parked_turn(session) {
             return None;
         }
         self.session = Some(session.clone());
@@ -1116,12 +1133,15 @@ mod tests {
         let thread_id = ThreadId::new();
         let mut store = ThreadEventStore::new(/*capacity*/ 2);
         store.push_notification(turn_started_notification(thread_id, "turn-1"));
-        store.push_request(exec_approval_request(
+        let approval = exec_approval_request(
             thread_id,
             "turn-1",
             "command-approval",
             /*approval_id*/ None,
-        ));
+        );
+        store.push_request(approval.clone());
+        store.push_request(approval.clone());
+        assert_eq!(store.pending_replay_requests(), [approval]);
         let large_payload = "x".repeat(1024 * 1024);
 
         for _ in 0..32 {

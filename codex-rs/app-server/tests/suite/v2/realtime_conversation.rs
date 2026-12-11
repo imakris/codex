@@ -1680,15 +1680,12 @@ async fn realtime_text_output_modality_requests_text_output_and_final_transcript
             text: "hello world".to_string(),
         }
     );
-    assert!(
-        timeout(
-            Duration::from_millis(200),
-            mcp.read_stream_until_notification_message("thread/realtime/transcript/done"),
-        )
-        .await
-        .is_err(),
-        "should not emit duplicate transcript done from audio transcript done"
-    );
+    // The audio transcript must not emit a second completion.
+    mcp.assert_no_notification(
+        "thread/realtime/transcript/done",
+        Duration::from_millis(200),
+    )
+    .await?;
 
     realtime_server.shutdown().await;
     Ok(())
@@ -1885,6 +1882,7 @@ async fn realtime_conversation_stop_emits_closed_notification(
         let request = mcp
             .send_thread_items_list_request(ThreadItemsListParams {
                 thread_id: started.thread_id.clone(),
+                defer_images: false,
                 turn_id: None,
                 cursor: None,
                 limit: None,
@@ -1951,6 +1949,7 @@ async fn realtime_conversation_stop_emits_closed_notification(
         let request = mcp
             .send_thread_turns_list_request(ThreadTurnsListParams {
                 thread_id: started.thread_id.clone(),
+                defer_images: false,
                 cursor: None,
                 limit: None,
                 sort_direction: None,

@@ -372,6 +372,9 @@ pub async fn reload_user_config(sess: &Arc<Session>) {
     Box::pin(sess.reload_user_config_layer()).await;
 }
 
+/// Marks the turn created by `Op::Compact`. Inline compaction stays on the original turn.
+pub(super) struct StandaloneCompaction;
+
 pub async fn compact(sess: &Arc<Session>, sub_id: String) {
     let local_reset = sess.enabled(Feature::TokenBudget);
     // Reject invalid settings before interrupting. Ordinary turn construction
@@ -423,6 +426,7 @@ pub async fn compact(sess: &Arc<Session>, sub_id: String) {
         turn_context
     };
 
+    turn_context.extension_data.insert(StandaloneCompaction);
     sess.spawn_task(turn_context, Vec::new(), CompactTask).await;
 }
 
@@ -556,6 +560,9 @@ pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) {
     sess.hooks().shutdown().await;
     sess.async_hook_results.close();
     while sess.async_hook_results.try_recv().is_ok() {}
+    // Prevent interrupted starts from registering after the last terminal drain.
+    let writes = &sess.services.unified_exec_manager.startup_publications;
+    writes.close();
     sess.services
         .unified_exec_manager
         .terminate_all_processes(/*graceful*/ false)
@@ -583,8 +590,6 @@ pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) {
     // Interrupted turns can still be recording approval results or saving approved settings.
     sess.approval_publications.wait().await;
 
-    let writes = &sess.services.unified_exec_manager.startup_publications;
-    writes.close();
     writes.wait().await;
 
     crate::hook_runtime::run_session_end_hooks(sess).await;

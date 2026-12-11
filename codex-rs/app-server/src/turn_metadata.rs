@@ -1,6 +1,7 @@
 //! Stage facts privately until the completion transaction publishes their history position.
 //! Equal positions assume the same rollout prefix, including across restarts.
 use anyhow::Result;
+use codex_app_server_protocol::TURN_METADATA_FORMAT;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_protocol::ThreadId;
 use codex_state::SqliteConfig;
@@ -9,8 +10,6 @@ use codex_state::retry_on_sqlite_busy;
 use sqlx::SqliteConnection;
 use sqlx::SqlitePool;
 use tokio::sync::OnceCell;
-
-use crate::turn_metadata_extractors::FORMAT;
 
 mod reader;
 mod schema;
@@ -54,7 +53,7 @@ impl TurnCache {
                 let mut tx = db.begin_immediate().await?;
                 if !initialized(&mut tx).await? {
                     let schema = sqlx::AssertSqlSafe(format!(
-                        "{} PRAGMA user_version={FORMAT}",
+                        "{} PRAGMA user_version={TURN_METADATA_FORMAT}",
                         schema::SCHEMA
                     ));
                     sqlx::raw_sql(schema).execute(&mut *tx).await?;
@@ -70,7 +69,7 @@ async fn initialized(db: &mut SqliteConnection) -> Result<bool> {
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(db)
         .await?;
-    Ok(version == FORMAT)
+    Ok(version == TURN_METADATA_FORMAT)
 }
 
 impl TurnCache {
@@ -93,10 +92,26 @@ impl TurnCache {
         items: Vec<TurnItem>,
         completion: Option<(i64, Option<i64>)>,
     ) -> Result<()> {
-        let first_batch = turn.count == items.len() as i64;
-        let contributions = worker::extract_item_metadata(items).await?;
+        let first_batch = turn.count == (items.len() + turn.patches.len()) as i64;
+        let mut contributions = worker::extract_item_metadata(items).await?;
         // History ordinals are nonnegative. A private row never matches a read.
         let (position, answer) = completion.unwrap_or((-1, None));
+        if completion.is_some() && !turn.patches.is_empty() {
+            anyhow::ensure!(turn.counts_ready, "missing final file counts");
+            for patch in &turn.patches {
+                let records = serde_json::to_string(&[&patch.record])?;
+                // SQLite stores the record without the two array brackets.
+                anyhow::ensure!(
+                    records.len() - 2 < patch.budget,
+                    "patch metadata exceeds source"
+                );
+                contributions.push(Contribution {
+                    ordinal: patch.ordinal,
+                    item_id: patch.item_id.clone(),
+                    records,
+                });
+            }
+        }
         let mut tx = self.writer().await?.begin_immediate().await?;
         let rollout = rollout.to_string();
         let write = if first_batch {

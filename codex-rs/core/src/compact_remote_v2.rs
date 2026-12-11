@@ -36,6 +36,7 @@ use crate::responses_metadata::CompactionTurnMetadata;
 use crate::responses_retry::ResponsesStreamRequest;
 use crate::responses_retry::ResponsesStreamRetryState;
 use crate::responses_retry::handle_response_stream_error;
+use crate::responses_retry::terminal_error_event;
 use crate::session::RequestEffortUsage;
 use crate::session::SamplingInterrupt;
 use crate::session::session::Session;
@@ -89,6 +90,7 @@ use installation::run_compaction;
 
 #[path = "compact_remote_v2_media.rs"]
 mod media;
+pub(crate) use media::media_range;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RetainedImageBudget {
@@ -287,9 +289,10 @@ async fn run_remote_compact_task_inner(
             sess.track_turn_codex_error(turn_context, &err);
             // Pre-turn failures are reported by run_turn after preserving the incoming prompt.
             if !matches!(phase, CompactionPhase::PreTurn) {
-                let event = EventMsg::Error(
-                    err.to_error_event(Some("Error running remote compact task".to_string())),
-                );
+                let event = EventMsg::Error(terminal_error_event(
+                    &err,
+                    Some("Error running remote compact task".to_string()),
+                ));
                 sess.send_event(turn_context, event).await;
             }
             Err(err)
@@ -1653,6 +1656,7 @@ mod tests {
                 usage_metadata: None,
                 reasoning_removals: None,
                 end_turn: Some(true),
+                engine_timing: None,
             })
         };
         // Neither response produces a usable summary. Both consumed tokens.
@@ -1799,6 +1803,7 @@ mod tests {
                 usage_metadata: None,
                 reasoning_removals: None,
                 end_turn: Some(true),
+                engine_timing: None,
             }),
             hook_output: crate::client_common::SamplingCharge {
                 hooks: codex_hooks::ModelRequestHookOutcome {
@@ -1878,6 +1883,7 @@ mod tests {
                 }),
                 reasoning_removals: None,
                 end_turn: Some(true),
+                engine_timing: None,
             }),
         ]);
 

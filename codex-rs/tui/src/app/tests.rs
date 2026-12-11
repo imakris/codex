@@ -36,6 +36,8 @@ mod background_task_defaults_tests;
 mod browsing_pagination_tests;
 #[path = "tests/buffered_replay.rs"]
 mod buffered_replay;
+#[path = "tests/command_auth_daybreak_tests.rs"]
+mod command_auth_daybreak;
 #[path = "tests/connector_policy.rs"]
 mod connector_policy;
 #[path = "tests/disconnect_tests.rs"]
@@ -144,9 +146,11 @@ use crate::app_event::HistoryBatchEntryResponse;
 use crate::app_server_session::user_message_submission::ActiveTurnSteerRace;
 use crate::app_server_session::user_message_submission::active_turn_not_steerable_turn_error;
 use crate::app_server_session::user_message_submission::active_turn_steer_race;
+use crate::backend_id::ThreadKey;
 use crate::clipboard_copy::worker::PasteSource;
 use crate::test_support::boxed_future;
 use codex_app_server_protocol::ThreadItem;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 async fn drain_managed_worktree_start(app: &mut App, server: &mut AppServerSession) {
     if let Some((mode, name)) = app.pending_start_managed_worktree.take() {
@@ -682,8 +686,10 @@ async fn enqueue_primary_thread_session_replays_buffered_approval_after_attach()
             &app_server.request_handle(),
         )],
     );
-    app.enqueue_primary_thread_request(approval_request.clone())
-        .await?;
+    app.startup_events
+        .push_back(ThreadBufferedEvent::Request(Box::new(
+            approval_request.clone(),
+        )));
     app.handle_app_server_event(
         &app_server,
         codex_app_server_client::AppServerEvent::ServerNotification(Box::new(
@@ -1230,13 +1236,26 @@ async fn active_thread_drain_yields_after_frame_deadline_without_dropping_events
     Ok(())
 }
 
-async fn drain_app_events(
+async fn start_primary(app: &mut App, server: &mut AppServerSession) -> Result<ThreadKey> {
+    let source = server.start_thread(&app.config).await?;
+    let key = app.thread_view_key(source.session.thread_id);
+    app.enqueue_primary_thread_session(source.session, source.turns)
+        .await?;
+    Ok(key)
+}
+
+fn next_app_event(app: &mut App, events: &mut UnboundedReceiver<AppEvent>) -> Option<AppEvent> {
+    app.pop_deferred_view_event()
+        .or_else(|| events.try_recv().ok())
+}
+
+pub(super) async fn drain_app_events(
     app: &mut App,
     tui: &mut tui::Tui,
     server: &mut AppServerSession,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
 ) -> Result<()> {
-    while let Ok(event) = events.try_recv() {
+    while let Some(event) = next_app_event(app, events) {
         boxed_future!(app.handle_event(tui, server, event)).await?;
     }
     Ok(())
@@ -1290,6 +1309,8 @@ async fn selected_side_thread_close_is_handled_by_foreground_event_owner() -> Re
     let event = app
         .pop_active_thread_event()
         .expect("thread closure should remain queued for the foreground loop");
+    // A preference change while the child has focus requires a fresh parent widget.
+    app.local_settings.tui.animations = !app.local_settings.tui.animations;
     app.handle_active_thread_event(&mut tui, &mut app_server, event)
         .await?;
 
@@ -2241,7 +2262,7 @@ async fn collab_receiver_notification_does_not_cache_not_found_thread() {
         ),
     )));
 
-    assert_eq!(app.threads.agent_navigation.get(&receiver_thread_id), None);
+    assert_eq!(app.agents().get(&receiver_thread_id), None);
 }
 
 #[tokio::test]
@@ -2312,8 +2333,7 @@ async fn archived_untracked_threads_do_not_appear_in_agent_picker() -> Result<()
         agent_role: Some("explorer".into()),
     };
     let request_id = app
-        .threads
-        .agent_navigation
+        .agents_mut()
         .begin_picker_refresh(primary_thread_id)
         .expect("picker refresh after missed archive");
     assert!(
@@ -2357,7 +2377,7 @@ async fn archived_untracked_threads_do_not_appear_in_agent_picker() -> Result<()
         .replace(&archived_thread_id.to_string(), "[archived]")
     );
     assert_eq!(
-        app.threads.agent_navigation.ordered_thread_ids(),
+        app.agents().ordered_thread_ids(),
         vec![primary_thread_id, archived_thread_id]
     );
     assert_eq!(app.active_thread_id(), Some(primary_thread_id));
@@ -2384,7 +2404,7 @@ async fn open_agent_picker_keeps_missing_threads_for_replay() -> Result<()> {
         true
     );
     assert_eq!(
-        app.threads.agent_navigation.get(&thread_id),
+        app.agents().get(&thread_id),
         Some(&AgentPickerThreadEntry {
             agent_nickname: None,
             agent_role: None,
@@ -2393,10 +2413,7 @@ async fn open_agent_picker_keeps_missing_threads_for_replay() -> Result<()> {
             is_closed: true,
         })
     );
-    assert_eq!(
-        app.threads.agent_navigation.ordered_thread_ids(),
-        vec![thread_id]
-    );
+    assert_eq!(app.agents().ordered_thread_ids(), vec![thread_id]);
     Ok(())
 }
 
@@ -2412,7 +2429,7 @@ async fn open_agent_picker_preserves_cached_metadata_for_replay_threads() -> Res
     app.threads
         .thread_event_channels
         .insert(thread_id, ThreadEventChannel::new(/*capacity*/ 1));
-    app.threads.agent_navigation.upsert(
+    app.agents_mut().upsert(
         thread_id,
         Some("Robie".to_string()),
         Some("explorer".to_string()),
@@ -2426,7 +2443,7 @@ async fn open_agent_picker_preserves_cached_metadata_for_replay_threads() -> Res
         true
     );
     assert_eq!(
-        app.threads.agent_navigation.get(&thread_id),
+        app.agents().get(&thread_id),
         Some(&AgentPickerThreadEntry {
             agent_nickname: Some("Robie".to_string()),
             agent_role: Some("explorer".to_string()),
@@ -2450,8 +2467,7 @@ async fn open_agent_picker_preserves_running_hints_until_observed_completion() -
     app.threads
         .thread_event_channels
         .insert(thread_id, ThreadEventChannel::new(/*capacity*/ 4));
-    app.threads
-        .agent_navigation
+    app.agents_mut()
         .record_sub_agent_activity(SubAgentActivityDisplay {
             thread_id,
             agent_path: "/root/child".to_string(),
@@ -2467,10 +2483,7 @@ async fn open_agent_picker_preserves_running_hints_until_observed_completion() -
         is_running: true,
         is_closed: false,
     };
-    assert_eq!(
-        app.threads.agent_navigation.get(&thread_id),
-        Some(&expected_entry)
-    );
+    assert_eq!(app.agents().get(&thread_id), Some(&expected_entry));
     let status = loop {
         let event = app_event_rx.try_recv().expect("agent status history cell");
         if let AppEvent::InsertHistoryCell(cell) = event {
@@ -2496,10 +2509,7 @@ async fn open_agent_picker_preserves_running_hints_until_observed_completion() -
 
     Box::pin(app.open_agent_picker(&mut app_server)).await;
 
-    assert_eq!(
-        app.threads.agent_navigation.get(&thread_id),
-        Some(&expected_entry)
-    );
+    assert_eq!(app.agents().get(&thread_id), Some(&expected_entry));
     app.enqueue_thread_notification(thread_id, turn_started_notification(thread_id, "turn-1"))
         .await?;
     app.enqueue_thread_notification(
@@ -2511,12 +2521,8 @@ async fn open_agent_picker_preserves_running_hints_until_observed_completion() -
     Box::pin(app.open_agent_picker(&mut app_server)).await;
 
     expected_entry.is_running = false;
-    assert_eq!(
-        app.threads.agent_navigation.get(&thread_id),
-        Some(&expected_entry)
-    );
-    app.threads
-        .agent_navigation
+    assert_eq!(app.agents().get(&thread_id), Some(&expected_entry));
+    app.agents_mut()
         .record_sub_agent_activity(SubAgentActivityDisplay {
             thread_id,
             agent_path: "/root/child".to_string(),
@@ -2526,20 +2532,14 @@ async fn open_agent_picker_preserves_running_hints_until_observed_completion() -
     Box::pin(app.open_agent_picker(&mut app_server)).await;
 
     expected_entry.is_running = false;
-    assert_eq!(
-        app.threads.agent_navigation.get(&thread_id),
-        Some(&expected_entry)
-    );
+    assert_eq!(app.agents().get(&thread_id), Some(&expected_entry));
     app.enqueue_thread_notification(thread_id, turn_started_notification(thread_id, "turn-2"))
         .await?;
 
     Box::pin(app.open_agent_picker(&mut app_server)).await;
 
     expected_entry.is_running = true;
-    assert_eq!(
-        app.threads.agent_navigation.get(&thread_id),
-        Some(&expected_entry)
-    );
+    assert_eq!(app.agents().get(&thread_id), Some(&expected_entry));
     Ok(())
 }
 
@@ -2560,19 +2560,18 @@ async fn open_agent_picker_clears_running_hint_from_completed_snapshot() -> Resu
             vec![test_turn("turn-1", TurnStatus::Completed, Vec::new())],
         ),
     );
-    app.threads
-        .agent_navigation
+    app.agents_mut()
         .record_sub_agent_activity(SubAgentActivityDisplay {
             thread_id,
             agent_path: "/root/child".to_string(),
             is_running_hint: true,
         });
-    assert!(!app.threads.agent_navigation.is_parent_owned(thread_id));
+    assert!(!app.agents().is_parent_owned(thread_id));
 
     Box::pin(app.open_agent_picker(&mut app_server)).await;
 
     assert_eq!(
-        app.threads.agent_navigation.get(&thread_id),
+        app.agents().get(&thread_id),
         Some(&AgentPickerThreadEntry {
             agent_nickname: None,
             agent_role: None,
@@ -2609,8 +2608,7 @@ async fn open_agent_picker_selects_path_backed_agent() -> Result<()> {
     app.threads
         .thread_event_channels
         .insert(thread_id, ThreadEventChannel::new(/*capacity*/ 1));
-    app.threads
-        .agent_navigation
+    app.agents_mut()
         .record_sub_agent_activity(SubAgentActivityDisplay {
             thread_id,
             agent_path: "/root/worker".to_string(),
@@ -2696,8 +2694,7 @@ async fn open_agent_picker_refreshes_replay_only_path_backed_liveness() -> Resul
         store.push_notification(turn_started_notification(thread_id, "turn-1"));
     }
     app.threads.thread_event_channels.insert(thread_id, channel);
-    app.threads
-        .agent_navigation
+    app.agents_mut()
         .record_sub_agent_activity(SubAgentActivityDisplay {
             thread_id,
             agent_path: "/root/child".to_string(),
@@ -2707,7 +2704,7 @@ async fn open_agent_picker_refreshes_replay_only_path_backed_liveness() -> Resul
     Box::pin(app.open_agent_picker(&mut app_server)).await;
 
     assert_eq!(
-        app.threads.agent_navigation.get(&thread_id),
+        app.agents().get(&thread_id),
         Some(&AgentPickerThreadEntry {
             agent_nickname: None,
             agent_role: None,
@@ -2728,7 +2725,7 @@ async fn open_agent_picker_prunes_terminal_metadata_only_threads() -> Result<()>
     .await
     .expect("embedded app server");
     let thread_id = ThreadId::new();
-    app.threads.agent_navigation.upsert(
+    app.agents_mut().upsert(
         thread_id,
         Some("Ghost".to_string()),
         Some("worker".to_string()),
@@ -2737,8 +2734,8 @@ async fn open_agent_picker_prunes_terminal_metadata_only_threads() -> Result<()>
 
     Box::pin(app.open_agent_picker(&mut app_server)).await;
 
-    assert_eq!(app.threads.agent_navigation.get(&thread_id), None);
-    assert!(app.threads.agent_navigation.is_empty());
+    assert_eq!(app.agents().get(&thread_id), None);
+    assert!(app.agents().is_empty());
     Ok(())
 }
 
@@ -2754,7 +2751,7 @@ async fn open_agent_picker_marks_terminal_read_errors_closed() -> Result<()> {
     app.threads
         .thread_event_channels
         .insert(thread_id, ThreadEventChannel::new(/*capacity*/ 1));
-    app.threads.agent_navigation.upsert(
+    app.agents_mut().upsert(
         thread_id,
         Some("Robie".to_string()),
         Some("explorer".to_string()),
@@ -2764,7 +2761,7 @@ async fn open_agent_picker_marks_terminal_read_errors_closed() -> Result<()> {
     Box::pin(app.open_agent_picker(&mut app_server)).await;
 
     assert_eq!(
-        app.threads.agent_navigation.get(&thread_id),
+        app.agents().get(&thread_id),
         Some(&AgentPickerThreadEntry {
             agent_nickname: Some("Robie".to_string()),
             agent_role: Some("explorer".to_string()),
@@ -2805,7 +2802,7 @@ fn open_agent_picker_marks_loaded_threads_open() -> Result<()> {
         Box::pin(app.open_agent_picker(&mut app_server)).await;
 
         assert_eq!(
-            app.threads.agent_navigation.get(&thread_id),
+            app.agents().get(&thread_id),
             Some(&AgentPickerThreadEntry {
                 agent_nickname: None,
                 agent_role: None,
@@ -2928,6 +2925,7 @@ fn selected_and_resumed_threads_use_server_capability_for_v1_and_v2_children() -
             &app.config,
         ))
         .await?;
+        app.bind_test_backend(app_server.backend_id());
         let root = Box::pin(app_server.resume_thread(
             &app.local_settings,
             app.config.clone(),
@@ -2940,6 +2938,9 @@ fn selected_and_resumed_threads_use_server_capability_for_v1_and_v2_children() -
         app.submit_active_thread_op(&mut app_server, Op::set_thread_name("Review changes".into()))
             .await?;
         let mut tui = crate::tui::test_support::make_test_tui()?;
+        // Resume hints use the saved name. Process its receipt before draining unrelated events.
+        let saved = super::agents_overview::tests::next_rename_result(&mut app_event_rx).await;
+        app.handle_event(&mut tui, &mut app_server, saved).await?;
         for (index, (child_thread_id, multi_agent_version)) in child_thread_ids
             .iter()
             .copied()
@@ -2955,12 +2956,12 @@ fn selected_and_resumed_threads_use_server_capability_for_v1_and_v2_children() -
                 .await?;
             assert_eq!(app.active_thread_id(), Some(child_thread_id));
             assert_eq!(
-                app.threads.agent_navigation.is_parent_owned(child_thread_id),
+                app.agents().is_parent_owned(child_thread_id),
                 multi_agent_version == MultiAgentVersion::V2
             );
             let composer = normalize_snapshot_paths(render_bottom_popup(&app.chat_widget, /*width*/ 80));
             let exit = app
-                .exit_info(ExitReason::UserRequested)
+                .exit_info(ExitReason::UserRequested).await
                 .format_exit_messages(/*color_enabled*/ false)
                 .join("\n")
                 .replace(&root_thread_id.to_string(), "ROOT_ID")
@@ -3023,7 +3024,7 @@ fn selected_and_resumed_threads_use_server_capability_for_v1_and_v2_children() -
         app.select_agent_thread(&mut tui, &mut app_server, root_thread_id)
             .await?;
 
-        app.threads.agent_navigation
+        app.agents_mut()
             .record_sub_agent_activity(SubAgentActivityDisplay {
                 thread_id: child_thread_ids[0],
                 agent_path: "/root/child-0".to_string(),
@@ -3037,7 +3038,7 @@ fn selected_and_resumed_threads_use_server_capability_for_v1_and_v2_children() -
             [child_thread_ids[1]].into_iter().collect()
         );
         assert_eq!(
-            app.threads.agent_navigation.get(&child_thread_ids[0]),
+            app.agents().get(&child_thread_ids[0]),
             Some(&AgentPickerThreadEntry {
                 agent_nickname: Some("child-0".to_string()),
                 agent_role: Some("worker".to_string()),
@@ -3046,8 +3047,8 @@ fn selected_and_resumed_threads_use_server_capability_for_v1_and_v2_children() -
                 is_closed: false,
             })
         );
-        assert!(!app.threads.agent_navigation.is_parent_owned(child_thread_ids[0]));
-        assert!(app.threads.agent_navigation.is_parent_owned(child_thread_ids[1]));
+        assert!(!app.agents().is_parent_owned(child_thread_ids[0]));
+        assert!(app.agents().is_parent_owned(child_thread_ids[1]));
 
         app.select_agent_thread(&mut tui, &mut app_server, child_thread_ids[0])
             .await?;
@@ -3092,7 +3093,7 @@ fn selected_and_resumed_threads_use_server_capability_for_v1_and_v2_children() -
         )
         .await?;
         while app_event_rx.try_recv().is_ok() {}
-        assert_eq!(app.exit_info(ExitReason::UserRequested).resume_hint, None);
+        assert_eq!(app.exit_info(ExitReason::UserRequested).await.resume_hint, None);
         app.chat_widget
             .restore_user_message_to_composer("direct resume stays view-only".into());
         let draft = app.chat_widget.composer_text_with_pending();
@@ -3128,7 +3129,7 @@ fn attach_live_thread_for_selection_rejects_empty_non_ephemeral_fallback_threads
         let started = app_server.start_thread(&config).await?;
         let thread_id = started.session.thread_id;
         let mut app = make_test_app().await;
-        app.threads.agent_navigation.upsert(
+        app.agents_mut().upsert(
             thread_id,
             Some("Scout".to_string()),
             Some("worker".to_string()),
@@ -3168,7 +3169,7 @@ fn attach_live_thread_for_selection_rejects_unmaterialized_fallback_threads() ->
         ephemeral_config.ephemeral = true;
         let started = app_server.start_thread(&ephemeral_config).await?;
         let thread_id = started.session.thread_id;
-        app.threads.agent_navigation.upsert(
+        app.agents_mut().upsert(
             thread_id,
             Some("Scout".to_string()),
             Some("worker".to_string()),
@@ -3315,6 +3316,7 @@ async fn reopen_saved_side_chat(during: DuringOpen) -> Result<()> {
     proxy.await??;
 
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
+    app.bind_test_backend(server.backend_id());
     let started = server
         .resume_thread(
             &app.local_settings,
@@ -3384,6 +3386,7 @@ async fn reopen_saved_side_chat(during: DuringOpen) -> Result<()> {
         ));
     }
     finish_discovery(&mut app, &mut tui, &mut server).await?;
+    assert_eq!(app.backend_registry.owner(child), Some(server.backend_id()));
     assert_eq!(
         app.sidebar().unwrap().latest_prompts,
         HashMap::from([
@@ -3709,7 +3712,7 @@ async fn reopen_saved_side_chat(during: DuringOpen) -> Result<()> {
         assert_eq!(
             (
                 app.threads.thread_event_channels[&child].attachment(),
-                app.threads.agent_navigation.get(&child).unwrap().is_closed,
+                app.agents().get(&child).unwrap().is_closed,
                 server.viewed_revision(child, /*frozen*/ false)
             ),
             (
@@ -3766,6 +3769,14 @@ async fn reopen_saved_side_chat(during: DuringOpen) -> Result<()> {
         ))),
     )
     .await;
+    // The saved name has settled, but the earlier attachment has yet to install.
+    let edit = AppEvent::RenameAgentsOverviewThread {
+        thread_id: child,
+        name: "Edited while opening".into(),
+    };
+    app.handle_event(&mut tui, &mut server, edit).await?;
+    let saved = super::agents_overview::tests::next_rename_result(&mut events).await;
+    app.handle_event(&mut tui, &mut server, saved).await?;
     let notifications = [
         turn_started_notification(child, "during-open"),
         agent_message_delta_notification(child, "during-open", "live-item", "first"),
@@ -3796,6 +3807,10 @@ async fn reopen_saved_side_chat(during: DuringOpen) -> Result<()> {
     {
         let store = app.threads.thread_event_channels[&child].store.lock().await;
         assert_eq!(store.active_turn_id(), Some("during-open"));
+        assert_eq!(
+            store.session.as_ref().unwrap().thread_name.as_deref(),
+            Some("Edited while opening")
+        );
         assert_eq!(store.session.as_ref().unwrap().approval_policy, live_policy);
         let deltas: Vec<_> = store
             .buffer
@@ -3822,7 +3837,7 @@ async fn reopen_saved_side_chat(during: DuringOpen) -> Result<()> {
         [Some(children[0]), Some(child)]
     );
     assert_eq!(app.active_side_parent_thread_id(), Some(parent));
-    assert!(app.threads.agent_navigation.get(&child).is_some());
+    assert!(app.agents().get(&child).is_some());
     let channel = &app.threads.thread_event_channels[&child];
     assert_eq!(channel.attachment(), ThreadEventAttachment::Live);
     {
@@ -4034,7 +4049,7 @@ async fn reopen_saved_side_chat(during: DuringOpen) -> Result<()> {
 #[tokio::test]
 async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()> {
     let (mut app, mut app_event_rx, mut op_rx) = make_test_app_with_channels().await;
-    app.app_event_tx = AppEventSender::for_app(app.app_event_tx.app_event_tx.clone());
+    app.app_event_tx = AppEventSender::for_app(app.app_event_tx.channel());
     // Both pane footers should fit the same way on Unix and Windows.
     std::fs::write(
         &app.local_settings.user_config_path,
@@ -4221,8 +4236,7 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
             .contains_key(&side_thread_id)
     );
     assert!(
-        !app.threads
-            .agent_navigation
+        !app.agents()
             .get(&side_thread_id)
             .expect("side start should seed navigation before thread/started")
             .is_closed
@@ -4544,8 +4558,9 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
             }
             assert!(app.transcript_view.is_select_mode());
             assert!(
-                app.threads.side_companions[&parent_thread_id]
-                    .view
+                app.view_for_thread(parent_thread_id)
+                    .unwrap()
+                    .transcript_view
                     .is_search_editing()
             );
             app.threads.pending_server_profiles.remove(&side_thread_id);
@@ -4703,8 +4718,9 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
     assert_eq!(app.current_displayed_thread_id(), Some(side_thread_id));
     assert!(app.transcript_view.is_select_mode());
     assert!(
-        !app.threads.side_companions[&parent_thread_id]
-            .view
+        !app.view_for_thread(parent_thread_id)
+            .unwrap()
+            .transcript_view
             .has_active_interaction()
     );
     app.transcript_view.end_select_mode();
@@ -4805,6 +4821,9 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
     }
 
     // A delta queued just before switching must appear once in the inactive pane.
+    let child_view = app.chat_widget.view_id().clone();
+    let child_draft = app.chat_widget.composer_text_with_pending();
+    app.chat_widget.apply_external_edit("!pwd".into());
     app.transcript_view.jump_to_latest();
     app.enqueue_thread_notification(
         side_thread_id,
@@ -4821,11 +4840,20 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
     drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
     let frame = side_frame(&mut app, &mut tui, size)?;
     assert_eq!(frame.matches("unfinished answer").count(), 1, "{frame}");
+    let (_, shell_draft) = frame
+        .lines()
+        .find(|row| row.contains("pwd"))
+        .and_then(|row| row.split_once('│'))
+        .expect("passive shell draft is visible");
+    assert_app_snapshot!("passive_side_shell_draft", shell_draft);
 
     // A text drag reflows immediately. With retained graphics only the guide moves.
     let wide = Size::new(/*width*/ 300, /*height*/ 18);
     tui.terminal = terminal_at(wide);
     keys!(toggle);
+    assert_eq!(app.chat_widget.view_id(), &child_view);
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "!pwd");
+    app.chat_widget.apply_external_edit(child_draft);
     let path = app.local_settings.user_config_path.clone();
     let divider_at = |tui: &tui::Tui, y| {
         (0..wide.width)
@@ -4850,7 +4878,7 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
                     Some(image_path),
                 )));
             app.transcript_view.jump_to_latest();
-            app.app_server_backend_id = Some(app_server.backend_id());
+            app.bind_test_backend(app_server.backend_id());
             app.backend_registry.connect(&app_server);
             let mut requests = crate::tui::test_support::record_frame_requests(&mut tui);
             side_frame(&mut app, &mut tui, wide)?;
@@ -5083,6 +5111,12 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
     assert_eq!(app.current_displayed_thread_id(), Some(side_thread_id));
     let delta = agent_message_delta_notification(parent, turn, "reply", "while unfocused");
     app.enqueue_thread_notification(parent, delta).await?;
+    drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
+    // The next paint expands a reply wrapped to a narrower pane.
+    app.view_for_thread_mut(parent)
+        .unwrap()
+        .chat_widget
+        .on_terminal_resize(/*width*/ 16);
     let streaming = side_frame(&mut app, &mut tui, size)?;
     let item = ThreadItemPayload::AgentMessage {
         moderation: None,
@@ -5106,6 +5140,7 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
         }),
     )
     .await?;
+    drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
     let completed = side_frame(&mut app, &mut tui, size)?;
     // Normalize the changing timer while preserving any shortcut hint.
     let visible_turn = |frame: &str| {
@@ -5207,14 +5242,23 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
         )
         .await?;
     }
+    drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
     let finished = side_frame(&mut app, &mut tui, size)?;
     let (_, after_command) = finished
         .split_once("Ran echo sidebar-check")
         .unwrap_or_else(|| panic!("{finished}"));
     // Compact activity groups show the latest command. Inspect the earlier row in place.
-    let pane = &app.threads.side_companions[&parent_thread_id];
+    let cells = &app
+        .view_for_thread(parent_thread_id)
+        .unwrap()
+        .transcript_cells;
+    let first_command = cells
+        .iter()
+        .map(|cell| lines_to_single_string(&cell.transcript_lines(/*width*/ 80)))
+        .find(|text| text.contains("echo background"))
+        .expect("first command");
     insta::assert_snapshot!(
-        lines_to_single_string(&pane.cells[pane.parked_tail - 1].transcript_lines(/*width*/ 80)),
+        first_command,
         @"$ echo background\n✗ (1) • 0ms"
     );
     assert!(after_command.contains("Command finished."), "{finished}");
@@ -5262,13 +5306,11 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
         keys!(kill_line, kill_line);
     }
     app.chat_widget.insert_str("/qui");
-    keys!(
-        KeyCode::Esc.into(),
-        prefix,
-        side,
-        prefix,
-        KeyCode::Char('t').into()
-    );
+    keys!(KeyCode::Esc.into(), prefix, side);
+    // A live editor remembers dismissing the completion. Force the fallback that
+    // restores the draft from a snapshot and opens its completion under the chooser.
+    app.invalidate_thread_view(app.thread_view_key(parent_thread_id));
+    keys!(prefix, KeyCode::Char('t').into());
     assert!(!app.chat_widget.no_modal_or_popup_active());
     assert_eq!(app.chat_widget.composer_text_with_pending(), "/qui");
     keys!(KeyCode::Enter.into());
@@ -5277,17 +5319,15 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
 
     // Copy a retained range with the child composer still focused.
     side_frame(&mut app, &mut tui, even)?;
-    let parent = app
-        .threads
-        .side_companions
-        .get_mut(&parent_thread_id)
-        .unwrap();
-    parent.view.jump_to_latest();
-    assert!(parent.view.begin_select_mode(&parent.cells));
+    let peer = app.view_for_thread_mut(parent_thread_id).unwrap();
+    let view = &mut peer.transcript_view;
+    let cells = &peer.transcript_cells;
+    view.jump_to_latest();
+    assert!(view.begin_select_mode(cells));
     for key in [KeyCode::Char('v'), KeyCode::Right] {
-        parent.view.handle_key(key.into(), &parent.cells);
+        view.handle_key(key.into(), cells);
     }
-    assert!(parent.view.has_selection_range());
+    assert!(view.has_selection_range());
     keys!(KeyEvent::new(KeyCode::Insert, KeyModifiers::CONTROL));
     assert_eq!(tui.clipboard.copied_text(PasteSource::Clipboard), "Co");
     assert_eq!(app.current_displayed_thread_id(), Some(side_thread_id));
@@ -5347,9 +5387,7 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
     let frame = side_frame(&mut app, &mut tui, even)?;
     let header = frame.lines().next().unwrap().split_once('│').unwrap().1;
     assert_app_snapshot!("side_chat_tabs", header.trim_end());
-    let owner = app
-        .app_server_backend_id
-        .unwrap_or_else(crate::backend_id::BackendId::new);
+    let owner = app.selected_backend_id();
     let local_registry = std::mem::replace(
         &mut app.backend_registry,
         crate::app::backend_registry::BackendRegistry::new([owner].into()),
@@ -5733,7 +5771,7 @@ async fn side_close_key_cannot_accept_a_replacing_approval() -> Result<()> {
     let mut app_server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let parent = ThreadId::new();
     let side_thread_id = ThreadId::new();
-    app.primary_thread_id = Some(parent);
+    app.bind_task_root(parent);
     app.bind_thread_view(Some(side_thread_id));
     app.threads
         .side_threads
@@ -5786,7 +5824,7 @@ async fn select_uncached_agent_thread_still_refreshes_liveness() -> Result<()> {
     ))
     .await?;
     let thread_id = ThreadId::new();
-    app.threads.agent_navigation.upsert(
+    app.agents_mut().upsert(
         thread_id,
         Some("Ghost".to_string()),
         Some("worker".to_string()),
@@ -5797,7 +5835,7 @@ async fn select_uncached_agent_thread_still_refreshes_liveness() -> Result<()> {
     Box::pin(app.select_agent_thread(&mut tui, &mut app_server, thread_id)).await?;
 
     assert_eq!(app.active_thread_id(), None);
-    assert_eq!(app.threads.agent_navigation.get(&thread_id), None);
+    assert_eq!(app.agents().get(&thread_id), None);
     app_server.shutdown().await?;
     Ok(())
 }
@@ -6163,6 +6201,15 @@ async fn remote_resume_rejects_explicit_permission_override() -> Result<()> {
         lines_to_single_string(&cell.display_lines(/*width*/ 80)),
         @"■ Permission overrides are not supported when resuming a remote task."
     );
+    let key = backend_id.thread(ThreadId::new());
+    app.app_server_target = settings.target.clone();
+    app.refresh_in_memory_config_from_disk().await?;
+    app.chat_widget = view_routing_tests::widget(&app, &mut tui);
+    view_routing_tests::park_root(&mut app, &mut tui, key).await?;
+    let loaded = app
+        .prepare_loaded_root(&mut tui, &mut server, key, &settings, /*picker*/ true)
+        .await;
+    assert!(matches!(loaded, Err(AppRunControl::Continue)));
     server.shutdown().await?;
     Ok(())
 }
@@ -6611,7 +6658,7 @@ async fn refresh_pending_thread_approvals_only_lists_inactive_threads() {
     let agent_thread_id =
         ThreadId::from_string("00000000-0000-0000-0000-000000000002").expect("valid thread");
 
-    app.primary_thread_id = Some(main_thread_id);
+    app.bind_task_root(main_thread_id);
     app.bind_thread_view(Some(main_thread_id));
     app.threads
         .thread_event_channels
@@ -6630,7 +6677,7 @@ async fn refresh_pending_thread_approvals_only_lists_inactive_threads() {
     app.threads
         .thread_event_channels
         .insert(agent_thread_id, agent_channel);
-    app.threads.agent_navigation.upsert(
+    app.agents_mut().upsert(
         agent_thread_id,
         Some("Robie".to_string()),
         Some("explorer".to_string()),
@@ -6656,7 +6703,7 @@ async fn inactive_thread_approval_bubbles_into_active_view() -> Result<()> {
     let agent_thread_id =
         ThreadId::from_string("00000000-0000-0000-0000-000000000022").expect("valid thread");
 
-    app.primary_thread_id = Some(main_thread_id);
+    app.bind_task_root(main_thread_id);
     app.bind_thread_view(Some(main_thread_id));
     app.threads
         .thread_event_channels
@@ -6674,7 +6721,7 @@ async fn inactive_thread_approval_bubbles_into_active_view() -> Result<()> {
             Vec::new(),
         ),
     );
-    app.threads.agent_navigation.upsert(
+    app.agents_mut().upsert(
         agent_thread_id,
         Some("Robie".to_string()),
         Some("explorer".to_string()),
@@ -6709,7 +6756,7 @@ async fn side_defers_parent_approval_overlay_until_parent_replay() -> Result<()>
     let side_thread_id =
         ThreadId::from_string("00000000-0000-0000-0000-000000000022").expect("valid thread");
 
-    app.primary_thread_id = Some(parent_thread_id);
+    app.bind_task_root(parent_thread_id);
     app.bind_thread_view(Some(side_thread_id));
     app.threads
         .side_threads
@@ -6841,7 +6888,7 @@ async fn side_defers_subagent_approval_overlay_until_side_exits() -> Result<()> 
     let quiet_thread_id =
         ThreadId::from_string("00000000-0000-0000-0000-000000000044").expect("valid thread");
 
-    app.primary_thread_id = Some(main_thread_id);
+    app.bind_task_root(main_thread_id);
     app.bind_thread_view(Some(side_thread_id));
     app.threads
         .side_threads
@@ -6859,7 +6906,7 @@ async fn side_defers_subagent_approval_overlay_until_side_exits() -> Result<()> 
             Vec::new(),
         ),
     );
-    app.threads.agent_navigation.upsert(
+    app.agents_mut().upsert(
         agent_thread_id,
         Some("Robie".to_string()),
         Some("explorer".to_string()),
@@ -7101,7 +7148,7 @@ async fn active_thread_file_change_approval_recovers_buffered_changes() {
         .expect("embedded app server");
     let thread_id = ThreadId::new();
     app.bind_thread_view(Some(thread_id));
-    app.primary_thread_id = Some(ThreadId::new());
+    app.bind_task_root(ThreadId::new());
     app.threads
         .overview
         .dispatched_requests
@@ -7376,7 +7423,7 @@ async fn inactive_thread_approval_badge_clears_after_turn_completion_notificatio
     let agent_thread_id =
         ThreadId::from_string("00000000-0000-0000-0000-000000000202").expect("valid thread");
 
-    app.primary_thread_id = Some(main_thread_id);
+    app.bind_task_root(main_thread_id);
     app.bind_thread_view(Some(main_thread_id));
     app.threads
         .thread_event_channels
@@ -7394,7 +7441,7 @@ async fn inactive_thread_approval_badge_clears_after_turn_completion_notificatio
             Vec::new(),
         ),
     );
-    app.threads.agent_navigation.upsert(
+    app.agents_mut().upsert(
         agent_thread_id,
         Some("Robie".to_string()),
         Some("explorer".to_string()),
@@ -7468,9 +7515,8 @@ async fn inactive_thread_started_notification_initializes_replay_session() -> Re
         ..test_thread_session(main_thread_id, primary_cwd.to_path_buf())
     };
 
-    app.primary_thread_id = Some(main_thread_id);
+    app.bind_task_root(main_thread_id);
     app.bind_thread_view(Some(main_thread_id));
-    app.primary_session_configured = Some(primary_session.clone());
     app.threads.thread_event_channels.insert(
         main_thread_id,
         ThreadEventChannel::new_with_session(
@@ -7555,7 +7601,7 @@ async fn inactive_thread_started_notification_initializes_replay_session() -> Re
     );
     assert_eq!(session.rollout_path, Some(rollout_path));
     assert_eq!(
-        app.threads.agent_navigation.get(&agent_thread_id),
+        app.agents().get(&agent_thread_id),
         Some(&AgentPickerThreadEntry {
             agent_nickname: Some("Robie".to_string()),
             agent_role: Some("explorer".to_string()),
@@ -7595,9 +7641,8 @@ async fn inactive_thread_started_notification_preserves_primary_model_when_path_
         ..test_thread_session(main_thread_id, primary_cwd.to_path_buf())
     };
 
-    app.primary_thread_id = Some(main_thread_id);
+    app.bind_task_root(main_thread_id);
     app.bind_thread_view(Some(main_thread_id));
-    app.primary_session_configured = Some(primary_session.clone());
     app.threads.thread_event_channels.insert(
         main_thread_id,
         ThreadEventChannel::new_with_session(
@@ -7729,7 +7774,15 @@ async fn thread_read_session_state_does_not_reuse_primary_permission_profile() {
         .await;
     assert!(cold_session.read_only_history);
 
-    app.primary_session_configured = Some(primary_session);
+    app.enqueue_primary_thread_session(primary_session, Vec::new())
+        .await
+        .unwrap();
+    app.chat_widget
+        .set_permission_profile_with_active_profile(
+            PermissionProfile::read_only(),
+            /*active_permission_profile*/ None,
+        )
+        .unwrap();
     let session = app
         .session_state_for_thread_read(read_thread_id, &thread, thread.cwd.to_inferred_path_uri())
         .await;
@@ -7915,7 +7968,7 @@ async fn side_start_block_message_allows_replacing_open_side_conversation() {
         Some("'/side' is unavailable until the main thread is ready.")
     );
 
-    app.primary_thread_id = Some(ThreadId::new());
+    app.bind_task_root(ThreadId::new());
     assert_eq!(app.side_start_block_message(), None);
 
     let parent_thread_id = ThreadId::new();
@@ -7944,7 +7997,7 @@ async fn side_parent_status_tracks_parent_turn_lifecycle() -> Result<()> {
     let mut app = make_test_app().await;
     let parent_thread_id = ThreadId::new();
     let side_thread_id = ThreadId::new();
-    app.primary_thread_id = Some(parent_thread_id);
+    app.bind_task_root(parent_thread_id);
     app.bind_thread_view(Some(side_thread_id));
     app.threads
         .side_threads
@@ -7997,7 +8050,7 @@ async fn side_parent_status_prioritizes_input_over_approval() -> Result<()> {
     let mut app = make_test_app().await;
     let parent_thread_id = ThreadId::new();
     let side_thread_id = ThreadId::new();
-    app.primary_thread_id = Some(parent_thread_id);
+    app.bind_task_root(parent_thread_id);
     app.bind_thread_view(Some(side_thread_id));
     app.threads
         .side_threads
@@ -8255,7 +8308,7 @@ async fn side_thread_snapshot_skips_session_header_preamble() {
 
     let parent_thread_id = ThreadId::new();
     let side_thread_id = ThreadId::new();
-    app.primary_thread_id = Some(parent_thread_id);
+    app.bind_task_root(parent_thread_id);
     app.threads
         .side_threads
         .insert(side_thread_id, SideThreadState::new(parent_thread_id));
@@ -8311,7 +8364,7 @@ async fn primary_thread_ignores_child_mcp_startup_notifications() {
         .expect("embedded app server");
     let parent_thread_id = ThreadId::new();
     let child_thread_id = ThreadId::new();
-    app.primary_thread_id = Some(parent_thread_id);
+    app.bind_task_root(parent_thread_id);
     app.bind_thread_view(Some(parent_thread_id));
     app.upsert_agent_picker_thread(
         child_thread_id,
@@ -8419,7 +8472,7 @@ async fn active_side_thread_renders_live_mcp_startup_notifications() {
         .expect("embedded app server");
     let parent_thread_id = ThreadId::new();
     let side_thread_id = ThreadId::new();
-    app.primary_thread_id = Some(parent_thread_id);
+    app.bind_task_root(parent_thread_id);
     app.threads
         .side_threads
         .insert(side_thread_id, SideThreadState::new(parent_thread_id));
@@ -8553,7 +8606,7 @@ async fn discard_side_thread_removes_agent_navigation_entry() -> Result<()> {
         app.threads
             .side_threads
             .insert(side_thread_id, SideThreadState::new(ThreadId::new()));
-        app.threads.agent_navigation.upsert(
+        app.agents_mut().upsert(
             side_thread_id,
             Some("Side".to_string()),
             Some("side".to_string()),
@@ -8565,7 +8618,7 @@ async fn discard_side_thread_removes_agent_navigation_entry() -> Result<()> {
                 .await
         );
 
-        assert_eq!(app.threads.agent_navigation.get(&side_thread_id), None);
+        assert_eq!(app.agents().get(&side_thread_id), None);
         assert!(!app.threads.side_threads.contains_key(&side_thread_id));
         Ok(())
     })
@@ -8584,7 +8637,7 @@ async fn discard_side_thread_keeps_local_state_when_server_close_fails() -> Resu
         app.threads
             .side_threads
             .insert(side_thread_id, SideThreadState::new(parent_thread_id));
-        app.threads.agent_navigation.upsert(
+        app.agents_mut().upsert(
             side_thread_id,
             Some("Side".to_string()),
             Some("side".to_string()),
@@ -8604,7 +8657,7 @@ async fn discard_side_thread_keeps_local_state_when_server_close_fails() -> Resu
                 .map(|state| state.parent_thread_id),
             Some(parent_thread_id)
         );
-        assert!(app.threads.agent_navigation.get(&side_thread_id).is_some());
+        assert!(app.agents().get(&side_thread_id).is_some());
         Ok(())
     })
     .await
@@ -8624,7 +8677,7 @@ async fn background_side_cleanup_removes_local_state_and_ignores_late_events() -
     app.threads
         .thread_event_channels
         .insert(side_thread_id, ThreadEventChannel::new(/*capacity*/ 4));
-    app.threads.agent_navigation.upsert(
+    app.agents_mut().upsert(
         side_thread_id,
         Some("Side".to_string()),
         Some("side".to_string()),
@@ -8674,7 +8727,7 @@ async fn background_side_cleanup_removes_local_state_and_ignores_late_events() -
             .thread_event_channels
             .contains_key(&side_thread_id)
     );
-    assert_eq!(app.threads.agent_navigation.get(&side_thread_id), None);
+    assert_eq!(app.agents().get(&side_thread_id), None);
     assert!(app.threads.abandoned_side_threads.contains(&side_thread_id));
 
     app.enqueue_thread_notification(
@@ -8726,7 +8779,7 @@ async fn discard_closed_side_thread_removes_local_state_without_server_rpc() {
     app.threads
         .thread_event_channels
         .insert(side_thread_id, ThreadEventChannel::new(/*capacity*/ 4));
-    app.threads.agent_navigation.upsert(
+    app.agents_mut().upsert(
         side_thread_id,
         Some("Side".to_string()),
         Some("side".to_string()),
@@ -8742,17 +8795,17 @@ async fn discard_closed_side_thread_removes_local_state_without_server_rpc() {
             .thread_event_channels
             .contains_key(&side_thread_id)
     );
-    assert_eq!(app.threads.agent_navigation.get(&side_thread_id), None);
+    assert_eq!(app.agents().get(&side_thread_id), None);
 }
 
 #[tokio::test]
-async fn active_non_primary_shutdown_target_returns_none_for_non_shutdown_event() -> Result<()> {
+async fn closed_agent_return_target_returns_none_for_non_shutdown_event() -> Result<()> {
     let mut app = make_test_app().await;
     app.bind_thread_view(Some(ThreadId::new()));
-    app.primary_thread_id = Some(ThreadId::new());
+    app.bind_task_root(ThreadId::new());
 
     assert_eq!(
-        app.active_non_primary_shutdown_target(&ServerNotification::SkillsChanged(
+        app.closed_agent_return_target(&ServerNotification::SkillsChanged(
             codex_app_server_protocol::SkillsChangedNotification {},
         )),
         None
@@ -8761,64 +8814,61 @@ async fn active_non_primary_shutdown_target_returns_none_for_non_shutdown_event(
 }
 
 #[tokio::test]
-async fn active_non_primary_shutdown_target_returns_none_for_primary_thread_shutdown() -> Result<()>
-{
+async fn closed_agent_return_target_returns_none_for_primary_thread_shutdown() -> Result<()> {
     let mut app = make_test_app().await;
     let thread_id = ThreadId::new();
     app.bind_thread_view(Some(thread_id));
-    app.primary_thread_id = Some(thread_id);
+    app.bind_task_root(thread_id);
 
     assert_eq!(
-        app.active_non_primary_shutdown_target(&thread_closed_notification(thread_id)),
+        app.closed_agent_return_target(&thread_closed_notification(thread_id)),
         None
     );
     Ok(())
 }
 
 #[tokio::test]
-async fn active_non_primary_shutdown_target_returns_ids_for_non_primary_shutdown() -> Result<()> {
+async fn closed_agent_return_target_returns_ids_for_non_primary_shutdown() -> Result<()> {
     let mut app = make_test_app().await;
     let active_thread_id = ThreadId::new();
     let primary_thread_id = ThreadId::new();
     app.bind_thread_view(Some(active_thread_id));
-    app.primary_thread_id = Some(primary_thread_id);
+    app.bind_task_root(primary_thread_id);
 
     assert_eq!(
-        app.active_non_primary_shutdown_target(&thread_closed_notification(active_thread_id)),
+        app.closed_agent_return_target(&thread_closed_notification(active_thread_id)),
         Some((active_thread_id, primary_thread_id))
     );
     Ok(())
 }
 
 #[tokio::test]
-async fn active_non_primary_shutdown_target_returns_none_when_shutdown_exit_is_pending()
--> Result<()> {
+async fn closed_agent_return_target_returns_none_when_shutdown_exit_is_pending() -> Result<()> {
     let mut app = make_test_app().await;
     let active_thread_id = ThreadId::new();
     let primary_thread_id = ThreadId::new();
     app.bind_thread_view(Some(active_thread_id));
-    app.primary_thread_id = Some(primary_thread_id);
+    app.bind_task_root(primary_thread_id);
     app.pending_shutdown_exit_thread_id = Some(active_thread_id);
 
     assert_eq!(
-        app.active_non_primary_shutdown_target(&thread_closed_notification(active_thread_id)),
+        app.closed_agent_return_target(&thread_closed_notification(active_thread_id)),
         None
     );
     Ok(())
 }
 
 #[tokio::test]
-async fn active_non_primary_shutdown_target_still_switches_for_other_pending_exit_thread()
--> Result<()> {
+async fn closed_agent_return_target_still_switches_for_other_pending_exit_thread() -> Result<()> {
     let mut app = make_test_app().await;
     let active_thread_id = ThreadId::new();
     let primary_thread_id = ThreadId::new();
     app.bind_thread_view(Some(active_thread_id));
-    app.primary_thread_id = Some(primary_thread_id);
+    app.bind_task_root(primary_thread_id);
     app.pending_shutdown_exit_thread_id = Some(ThreadId::new());
 
     assert_eq!(
-        app.active_non_primary_shutdown_target(&thread_closed_notification(active_thread_id)),
+        app.closed_agent_return_target(&thread_closed_notification(active_thread_id)),
         Some((active_thread_id, primary_thread_id))
     );
     Ok(())
@@ -8971,6 +9021,7 @@ async fn ctrl_l_preserves_the_transcript_and_draft_after_clearing_the_screen() -
             crate::app_server_session::ResumeModelSettings::RestoreFromThread,
         )
         .await?;
+    app.bind_test_backend(app_server.backend_id());
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
     app.scrollback_has_older_history = app_server.has_older_history(thread_id);
@@ -9140,7 +9191,6 @@ async fn make_test_app() -> Box<App> {
         feedback_audience: FeedbackAudience::External,
         environment_manager: Arc::new(EnvironmentManager::default_for_tests()),
         app_server_target: crate::AppServerTarget::Embedded,
-        app_server_backend_id: None,
         reconnect: Default::default(),
         pending_right_click_paste: None,
         right_click_paste_environment: super::right_click_paste::PasteEnvironment {
@@ -9168,10 +9218,6 @@ async fn make_test_app() -> Box<App> {
         pane_resize: None,
         passive_link_drag: None,
         sidebar_press: None,
-        primary_thread_id: None,
-        last_subagent_backfill_attempt: None,
-        primary_session_configured: None,
-        pending_primary_events: VecDeque::new(),
         dynamic_tool_status_updates: tokio::sync::broadcast::channel(/*capacity*/ 64).0,
         pending_startup_thread_start: false,
         pending_server_version_notice: None,
@@ -9257,7 +9303,6 @@ pub(super) async fn make_test_app_with_channels() -> (
             feedback_audience: FeedbackAudience::External,
             environment_manager: Arc::new(EnvironmentManager::default_for_tests()),
             app_server_target: crate::AppServerTarget::Embedded,
-            app_server_backend_id: None,
             reconnect: Default::default(),
             pending_right_click_paste: None,
             right_click_paste_environment: super::right_click_paste::PasteEnvironment {
@@ -9285,10 +9330,6 @@ pub(super) async fn make_test_app_with_channels() -> (
             pane_resize: None,
             passive_link_drag: None,
             sidebar_press: None,
-            primary_thread_id: None,
-            last_subagent_backfill_attempt: None,
-            primary_session_configured: None,
-            pending_primary_events: VecDeque::new(),
             dynamic_tool_status_updates: tokio::sync::broadcast::channel(/*capacity*/ 64).0,
             pending_startup_thread_start: false,
             pending_server_version_notice: None,
@@ -11746,6 +11787,7 @@ async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_place_scenario
         .await?;
     assert!(app_server.has_older_history(source_thread_id));
     let selected_turn = started.turns[3].clone();
+    app.bind_test_backend(app_server.backend_id());
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
     app.scrollback_has_older_history = app_server.has_older_history(source_thread_id);
@@ -11952,9 +11994,7 @@ async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_place_scenario
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let stable_cwd = "/tmp/project";
-    let cwd = test_path_buf(stable_cwd).display().to_string();
-    let transcript = transcript.replace(&cwd, &format!("{stable_cwd:<width$}", width = cwd.len()));
+    let transcript = normalize_snapshot_paths(transcript);
     insta::assert_snapshot!("owned_prompt_revert_retained_history", transcript);
     assert!(Arc::ptr_eq(
         &child,
@@ -12181,7 +12221,7 @@ async fn replace_chat_widget_reseeds_collab_agent_metadata_for_replay() {
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
     let receiver_thread_id =
         ThreadId::from_string("019cff70-2599-75e2-af72-b958ce5dc1cc").expect("valid thread");
-    app.threads.agent_navigation.upsert(
+    app.agents_mut().upsert(
         receiver_thread_id,
         Some("Robie".to_string()),
         Some("explorer".to_string()),
@@ -12311,7 +12351,7 @@ async fn refreshed_snapshot_session_persists_resumed_turns() {
     )
     .await;
 
-    assert!(app.threads.agent_navigation.is_parent_owned(thread_id));
+    assert!(app.agents().is_parent_owned(thread_id));
     assert_eq!(snapshot.session, Some(resumed_session.clone()));
     assert_eq!(snapshot.turns, resumed_turns);
 
@@ -12475,6 +12515,7 @@ async fn override_turn_context_sends_thread_settings_update() {
             crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref())
                 .await
                 .expect("embedded app server");
+        app.bind_test_backend(app_server.backend_id());
         let started = app_server
             .start_thread(app.chat_widget.config_ref())
             .await
@@ -12516,10 +12557,7 @@ async fn override_turn_context_sends_thread_settings_update() {
 
         assert_eq!(handled, true);
         assert_eq!(
-            app.primary_session_configured
-                .as_ref()
-                .expect("primary session")
-                .model,
+            app.root_session().await.expect("primary session").model,
             initial_model,
             "thread/settings/update response is only an ack; cached state changes on notification"
         );
@@ -12561,8 +12599,8 @@ async fn override_turn_context_sends_thread_settings_update() {
         )
         .await;
         let updated_session = app
-            .primary_session_configured
-            .as_ref()
+            .root_session()
+            .await
             .expect("primary session should be updated from notification");
         assert_eq!(updated_session.model, initial_model);
         assert_eq!(updated_session.reasoning_effort, initial_effort);
@@ -13056,9 +13094,8 @@ async fn inactive_thread_settings_notification_updates_cached_collaboration_mode
         },
     };
 
-    app.primary_thread_id = Some(primary_thread_id);
+    app.bind_task_root(primary_thread_id);
     app.bind_thread_view(Some(primary_thread_id));
-    app.primary_session_configured = Some(primary_session.clone());
     app.threads.thread_event_channels.insert(
         primary_thread_id,
         ThreadEventChannel::new_with_session(
@@ -13182,7 +13219,7 @@ async fn clear_only_ui_reset_preserves_chat_session_state() {
     }) as Arc<dyn HistoryCell>];
     app.overlay = Some(Overlay::new_transcript(
         app.transcript_cells.clone(),
-        crate::keymap::RuntimeKeymap::defaults().pager,
+        crate::keymap::RuntimeKeymap::defaults().pager.clone(),
         /*copy_on_select*/ false,
         /*mouse_scroll_speed*/ 1.0,
         /*bidi_layout*/ false,

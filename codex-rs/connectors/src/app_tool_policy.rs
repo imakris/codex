@@ -115,10 +115,12 @@ impl<'a> AppToolPolicyEvaluator<'a> {
 /// App settings from plugins enabled by configuration apply connector-wide.
 /// Tables use the standard config merge, with earlier plugin names taking
 /// precedence and explicit top-level app fields applied last.
+/// Apps defined only by plugins inherit `apps._default.enabled` when `enabled` is omitted.
 pub fn apps_config_from_layer_stack(
     config_layer_stack: &ConfigLayerStack,
 ) -> Option<AppsConfigToml> {
-    let overlays = apps_config_overlays(&config_layer_stack.effective_config());
+    let effective = config_layer_stack.effective_config();
+    let overlays = apps_config_overlays(&effective);
     if overlays.is_empty() {
         return None;
     }
@@ -127,7 +129,27 @@ pub fn apps_config_from_layer_stack(
         // Merge before decoding so omitted fields do not acquire serde defaults.
         merge_toml_values(&mut apps, &overlay);
     }
-    AppsConfigToml::deserialize(apps).ok()
+    // Resolve inheritance before AppConfig defaults a present table to enabled.
+    if let Some(top_level) = effective.get("apps")
+        && top_level
+            .get("_default")
+            .and_then(|defaults| defaults.get("enabled"))
+            .and_then(TomlValue::as_bool)
+            == Some(false)
+    {
+        for (id, app) in apps.as_table_mut()? {
+            if top_level.get(id).is_none()
+                && let Some(fields) = app.as_table_mut()
+            {
+                fields.entry("enabled").or_insert(TomlValue::Boolean(false));
+            }
+        }
+    }
+    let mut apps = AppsConfigToml::deserialize(apps).ok()?;
+    if config_layer_stack.app_tool_preapproval_disabled() {
+        apps.remove_tool_preapprovals();
+    }
+    Some(apps)
 }
 
 /// Projects field origins onto the effective `apps.*` paths using Apps precedence.

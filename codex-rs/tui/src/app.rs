@@ -4,6 +4,7 @@
 //! the focused app submodules.
 
 pub(crate) use self::agents_overview::PendingWorktree;
+pub(crate) use self::conversation_workspace::DraftCommandCenter;
 use crate::AppServerTarget;
 use crate::app_backtrack::BacktrackState;
 use crate::app_command::AppCommand;
@@ -15,6 +16,7 @@ use crate::app_event::PermissionProfileSelection;
 use crate::app_event::PluginLocation;
 use crate::app_event::PluginRemoteSectionError;
 use crate::app_event::RateLimitRefreshOrigin;
+use crate::app_event::RateLimitSource;
 use crate::app_event::RunningTaskExitAction;
 use crate::app_event::ThreadTitleDestination;
 #[cfg(target_os = "windows")]
@@ -204,6 +206,7 @@ mod agents_overview_actions;
 mod agents_overview_archive;
 mod agents_overview_details;
 pub(crate) mod agents_overview_discovery;
+mod agents_overview_preload;
 mod agents_overview_threads;
 mod agents_overview_usage;
 mod agents_overview_view;
@@ -223,6 +226,7 @@ pub(crate) mod backend_selection;
 pub(crate) mod backend_sessions;
 mod background_requests;
 mod cloud_environments;
+mod cloud_open;
 mod cloud_switch_wait;
 mod dynamic_tool_tasks;
 #[cfg(test)]
@@ -259,7 +263,6 @@ mod clipboard;
 mod footer_selection;
 mod native_history;
 mod owned_transcript;
-mod passive_pane;
 mod pending_interactive_replay;
 mod permission_shortcuts;
 mod pets;
@@ -277,6 +280,7 @@ mod resize_reflow;
 mod resume_config;
 mod resume_preparation;
 mod right_click_paste;
+mod root_view;
 mod status_line_settings;
 mod statusline_picker;
 pub(crate) use right_click_paste::PasteEnvironment;
@@ -287,8 +291,6 @@ mod server_version_notice;
 mod session_lifecycle;
 mod session_picker;
 mod side;
-mod side_capture;
-mod side_companion;
 mod side_focus;
 mod side_pane;
 mod sidebar;
@@ -314,10 +316,14 @@ mod thread_goal_actions;
 mod thread_links;
 mod thread_open;
 use thread_open::ThreadOpenState;
+mod thread_rename;
+use thread_rename::RenameOrigin;
+mod task_agents;
 mod thread_routing;
 mod thread_session_state;
 mod thread_settings;
 mod thread_title;
+mod thread_view_lifecycle;
 pub(crate) mod thread_views;
 mod transcript_export;
 pub(crate) use transcript_export::ExportConflict;
@@ -338,17 +344,17 @@ mod workspace_hud;
 use self::agent_navigation::AgentNavigationDirection;
 use self::agent_navigation::AgentNavigationState;
 use self::app_server_requests::PendingAppServerRequests;
-use self::loaded_threads::find_loaded_subagent_threads_for_primary;
+use self::loaded_threads::find_loaded_subagent_threads;
 use self::pending_interactive_replay::PendingInteractiveReplayState;
 pub(crate) use self::platform_actions::WindowsSandboxHost;
 use self::platform_actions::*;
 use self::side::SideParentStatus;
 use self::side::SideParentStatusChange;
 use self::side::SideThreadState;
-use self::side_companion::SideCompanion;
 use self::startup_prompts::*;
 pub(crate) use self::thread_events::ThreadInterruptFailure;
 use self::thread_events::*;
+use self::thread_views::ParkedView;
 use self::thread_views::ThreadView;
 use self::thread_views::ThreadViews;
 
@@ -643,7 +649,6 @@ pub(crate) struct App {
     feedback_audience: FeedbackAudience,
     environment_manager: Arc<EnvironmentManager>,
     app_server_target: AppServerTarget,
-    app_server_backend_id: Option<crate::backend_id::BackendId>,
     reconnect: reconnect::ReconnectState,
     pending_right_click_paste: Option<right_click_paste::PendingPaste>,
     right_click_paste_environment: right_click_paste::PasteEnvironment,
@@ -667,7 +672,7 @@ pub(crate) struct App {
     windows_sandbox: WindowsSandboxState,
 
     threads: BackendThreads,
-    background_voice: Option<side_capture::BackgroundVoice>,
+    background_voice: Option<voice_owner::BackgroundVoice>,
     /// Track title generation across thread switches and deduplicate automatic requests.
     /// Each pending Cloud title or dynamic-tool reply holds a receiver until its write finishes.
     cloud_title_shutdown: tokio::sync::watch::Sender<()>,
@@ -681,10 +686,6 @@ pub(crate) struct App {
     pane_resize: Option<side_pane::PaneResize>,
     passive_link_drag: Option<(ThreadId, Rect)>,
     sidebar_press: Option<side_focus::SidebarPress>,
-    primary_thread_id: Option<ThreadId>,
-    last_subagent_backfill_attempt: Option<ThreadId>,
-    primary_session_configured: Option<ThreadSessionState>,
-    pending_primary_events: VecDeque<ThreadBufferedEvent>,
     dynamic_tool_status_updates:
         tokio::sync::broadcast::Sender<codex_app_server_protocol::ThreadStatusChangedNotification>,
     pending_startup_thread_start: bool,
@@ -708,7 +709,7 @@ pub(crate) struct App {
     /// modal's terminal input has not settled.
     startup_pending_protected_request: bool,
     /// Invalidates in-flight full rate-limit reads when a newer rolling hard stop arrives.
-    account_email_request_id: Option<uuid::Uuid>,
+    account_email_request_id: Option<Box<account_status::AccountEmailRequestId>>,
     rate_limit_hard_stop_generation: u64,
     rate_limit_refresh_state: rate_limit_refresh::RateLimitRefreshState,
     pending_mcp_login_start: Option<PendingMcpLoginStart>,
@@ -1023,17 +1024,29 @@ impl App {
         {
             return Ok(AppRunControl::Continue);
         }
+        // Reserve the advertised retry key before either command center routes list chords.
+        if let TuiEvent::Key(key) = &event
+            && crate::key_hint::ctrl(KeyCode::Char('r')).is_press(*key)
+            && self.overlay.is_none()
+            && self.can_retry_reconnect()
+            && self.agents_overview_has_focus()
+            && !self.key_chord_matcher.is_pending()
+            && self.agents_overview.view_state.lock().is_ok_and(|state| {
+                state.rename_target.is_none()
+                    || !state.input.is_vim_enabled()
+                    || state.input.uses_vim_insert_cursor()
+            })
+        {
+            self.retry_reconnect();
+            return Ok(AppRunControl::Continue);
+        }
         if self.workspace_center_owns_input() {
             match &event {
                 TuiEvent::Key(key) => {
                     Box::pin(self.handle_workspace_key(tui, app_server, *key)).await;
                     if !self.agents_overview.workspace.is_open() {
                         self.cancel_cloud_inventory_refresh(app_server).await;
-                        if self.reconnect.presentation == reconnect::ReconnectPresentation::Overview
-                        {
-                            self.reconnect.presentation =
-                                reconnect::ReconnectPresentation::Conversation;
-                        }
+                        self.leave_reconnect_overview();
                     }
                     return Ok(AppRunControl::Continue);
                 }
@@ -1292,14 +1305,10 @@ impl App {
                     return Ok(AppRunControl::Continue);
                 }
                 let draft_cursor = self
-                    .threads
-                    .side_companions
-                    .get_mut(&current.passive_thread)
-                    .and_then(|pane| {
-                        let draft = &mut pane.display.draft;
-                        draft
-                            .handle_mouse(*press, Default::default())
-                            .then(|| draft.cursor())
+                    .view_for_thread(current.passive_thread)
+                    .and_then(|peer| {
+                        let (_, textarea) = peer.chat_widget.side_draft();
+                        textarea.preview_cursor_at(*press)
                     });
                 if let Err(err) = self.toggle_side_conversation(tui, app_server).await {
                     self.chat_widget.add_error_message(err.to_string());
@@ -1395,18 +1404,11 @@ impl App {
                 let activation_key = self.routed_key_activation.take();
                 self.chat_widget
                     .handle_disconnected_view_key(*key, activation_key);
-                if self.reconnect.presentation == reconnect::ReconnectPresentation::Overview
-                    && self
-                        .chat_widget
-                        .selected_index_for_present_view(agents_overview::AGENTS_OVERVIEW_VIEW_ID)
-                        .is_none()
-                {
-                    self.reconnect.presentation = reconnect::ReconnectPresentation::Conversation;
+                if self.overview_selected_index().is_none() {
+                    self.leave_reconnect_overview();
                 }
             } else {
-                if self.reconnect.presentation == reconnect::ReconnectPresentation::Overview {
-                    self.reconnect.presentation = reconnect::ReconnectPresentation::Conversation;
-                }
+                self.leave_reconnect_overview();
                 self.chat_widget
                     .handle_restricted_key(*key, RestrictedInputMode::Disconnected);
             }
@@ -1552,6 +1554,7 @@ impl App {
                         owner.refresh_realtime_microphone_level();
                     }
                     self.chat_widget.pre_draw_tick();
+                    self.preload_cloud_overview_thread(tui.frame_requester());
                     self.refresh_agents_overview_usage(app_server, tui.frame_requester());
                     self.render_chat_widget_frame(tui, screen_size)?;
                     if queued_prompt_needs_draw {

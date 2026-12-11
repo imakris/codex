@@ -1036,7 +1036,10 @@ async fn handoff_image_survives_model_rejection_and_submission_failure() {
         }],
     );
     insta::assert_snapshot!(source.bottom_pane.composer_text(), @"[Image #1]");
-    source.handle_restricted_key(KeyCode::Enter.into(), RestrictedInputMode::DraftHandoff);
+    source.handle_restricted_key(KeyCode::Enter.into(), RestrictedInputMode::CloudHandoff);
+    assert!(source.cloud_submission_pending());
+    source.handle_key_event(KeyCode::Esc.into());
+    assert!(!source.cloud_submission_pending());
     assert_no_submit_op(&mut source_ops);
 
     // A failed switch leaves the source active: submission must reject but retain the image.
@@ -1972,6 +1975,8 @@ async fn draft_handoffs_preserve_literal_and_shell_bang() {
         let draft = source.composer_draft_snapshot();
         assert_eq!(draft.text, text);
         assert_eq!(draft.command_prefix, Some(CommandPrefixHandling::NO_SHELL));
+        source.handle_restricted_key(KeyCode::Enter.into(), RestrictedInputMode::CloudHandoff);
+        assert!(source.cloud_submission_pending());
 
         let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
         chat.thread_id = Some(ThreadId::new());
@@ -1994,6 +1999,12 @@ async fn draft_handoffs_preserve_literal_and_shell_bang() {
         .set_composer_text("!pwd".into(), Vec::new(), Vec::new());
     let draft = source.composer_draft_snapshot();
     assert_eq!(draft.command_prefix, Some(CommandPrefixHandling::default()));
+    source.handle_restricted_key(KeyCode::Enter.into(), RestrictedInputMode::CloudHandoff);
+    assert!(!source.cloud_submission_pending());
+    insta::assert_snapshot!(
+        render_bottom_popup(&source, /*width*/ 80).lines().last().unwrap().trim(),
+        @"Shell commands are unavailable in Cloud                           Shell mode"
+    );
     let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::new());
     chat.restore_startup_draft(draft);
@@ -3311,7 +3322,7 @@ fn task_and_plugin_mentions_with_same_name_keep_prompt_order() {
     ];
 
     assert_eq!(
-        mention_bindings_from_user_inputs(&items, "@same @same"),
+        mention_bindings_from_user_inputs(&items),
         ["thread://task-123", "plugin://same@test"].map(|path| MentionBinding {
             sigil: '@',
             mention: "same".to_string(),
@@ -3333,8 +3344,45 @@ fn task_and_plugin_mentions_with_same_name_keep_prompt_order() {
         items[1].clone(),
     ];
     assert_eq!(
-        mention_bindings_from_user_inputs(&split_items, "Task @same @same"),
-        mention_bindings_from_user_inputs(&items, "@same @same")
+        mention_bindings_from_user_inputs(&split_items),
+        mention_bindings_from_user_inputs(&items)
+    );
+
+    let prefix = "Context mentions @second.\n## My request for Codex:\n";
+    let task2 = "[@same](thread://task-456)";
+    let plugin = "[@same](plugin://plugins~Plugin_same)";
+    let task_start = prefix.len();
+    let task2_start = task_start + task.len() + 1;
+    let plugin_start = task2_start + task2.len() + 1;
+    let mut linked_items = vec![UserInput::Text {
+        text: format!("{prefix}{task} {task2} {plugin} $same @second"),
+        text_elements: [
+            task_start..task_start + task.len(),
+            task2_start..task2_start + task2.len(),
+            plugin_start..plugin_start + plugin.len(),
+        ]
+        .into_iter()
+        .map(|range| TextElement::new(range.into(), Some("@same".into())).into())
+        .collect(),
+    }];
+    linked_items.extend(["same", "second"].map(|name| UserInput::Mention {
+        name: name.into(),
+        path: format!("plugin://plugins~Plugin_{name}"),
+    }));
+    assert_eq!(
+        mention_bindings_from_user_inputs(&linked_items),
+        [
+            ('@', "same", "thread://task-123"),
+            ('@', "same", "thread://task-456"),
+            ('@', "same", "plugin://plugins~Plugin_same"),
+            ('$', "same", "plugin://plugins~Plugin_same"),
+            ('@', "second", "plugin://plugins~Plugin_second"),
+        ]
+        .map(|(sigil, mention, path)| MentionBinding {
+            sigil,
+            mention: mention.into(),
+            path: path.into()
+        })
     );
 }
 
@@ -3373,7 +3421,7 @@ async fn task_mention_submission_and_transcript_preserve_the_visible_title() {
                 && text.contains("\"threadId\":\"task-123\"")
                 && text.ends_with("Inspect [@Review database migration](thread://task-123)")));
         assert_eq!(
-            mention_bindings_from_user_inputs(&items, &format!("Inspect @{title}")),
+            mention_bindings_from_user_inputs(&items),
             vec![MentionBinding {
                 sigil: '@',
                 mention: title.to_string(),
@@ -4032,6 +4080,10 @@ fn image_preparation_keeps_input_responsive_and_preserves_pending_input() {
                     assert!(reconnecting.contains("Reconnecting to server…"));
                     assert!(!reconnecting.contains("1h"));
                     chat.reconnect_failed(/*can_retry*/ true);
+                    chat.handle_disconnected_view_key(
+                        KeyCode::Esc.into(),
+                        /*activation_key*/ None,
+                    );
                     assert_eq!(chat.bottom_pane.composer_text(), "describe");
                     assert_eq!(
                         chat.bottom_pane.composer_draft_snapshot().local_images,

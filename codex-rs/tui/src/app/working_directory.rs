@@ -38,7 +38,7 @@ impl App {
         app_server: &mut AppServerSession,
         pending: PendingWorkingDirectoryChange,
     ) {
-        if self.primary_thread_id != Some(pending.source_thread_id)
+        if self.root_thread_id() != Some(pending.source_thread_id)
             || self.config.cwd != pending.source_cwd
             || !self
                 .chat_widget
@@ -84,7 +84,7 @@ impl App {
             ));
             return Ok(());
         }
-        if self.primary_thread_id != Some(source_thread_id)
+        if self.root_thread_id() != Some(source_thread_id)
             || self.config.cwd.as_path() != source_cwd.as_path()
             || !self
                 .chat_widget
@@ -199,7 +199,7 @@ impl App {
         if cells.iter().any(|cell| cell.as_any().is::<LoadingCell>()) {
             return self.working_directory_error("MCP inventory is still loading.");
         }
-        let agents = self.threads.agent_navigation.ordered_threads();
+        let agents = self.agents().ordered_threads();
         let closed_agents: HashSet<_> = agents
             .iter()
             .filter_map(|(id, agent)| agent.is_closed.then_some(*id))
@@ -440,8 +440,7 @@ impl App {
             return self.working_directory_error("Cannot check agent status.");
         }
         ids.extend(
-            self.threads
-                .agent_navigation
+            self.agents()
                 .ordered_threads()
                 .iter()
                 .filter_map(|(id, agent)| (!agent.is_closed).then_some(*id)),
@@ -497,7 +496,7 @@ impl App {
                 )
                 .await
         };
-        let mut transitioned = match transitioned {
+        let mut transitioned = match self.accept_primary_session(app_server, transitioned).await {
             Ok(value) => value,
             Err(e) => return self.working_directory_error(format!("Failed to change: {e}")),
         };
