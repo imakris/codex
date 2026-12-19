@@ -39,8 +39,19 @@ pub(super) const MAX_RECOVERY_BACKOFF: Duration = Duration::from_secs(30);
 /// Unsupported operations must return an explicit error; they must not claim success.
 pub enum CloudOperation {
     Request(Box<ClientRequest>),
+    /// Allocate a child without selecting it or applying local launch settings.
+    ForkThread {
+        thread_id: String,
+        last_turn_id: Option<String>,
+    },
     /// Opens a provisional attachment and serves its initial history on a scoped channel.
     PrepareThreadResume {
+        request_id: RequestId,
+        params: Box<codex_app_server_protocol::ThreadResumeParams>,
+        history: mpsc::Receiver<CloudCommand>,
+    },
+    /// Prepare a visible background conversation without selecting it.
+    PrepareVisibleThread {
         request_id: RequestId,
         params: Box<codex_app_server_protocol::ThreadResumeParams>,
         history: mpsc::Receiver<CloudCommand>,
@@ -196,9 +207,11 @@ pub struct CloudRequestHandle {
     skill_download: SkillDownloads,
     pub(super) reconnect: tokio::sync::watch::Sender<IdleReconnect>,
     pub(super) visible: Option<tokio::sync::watch::Sender<HashSet<String>>>,
+    history_login: Option<Arc<CloudPluginCatalog>>,
     pub(super) attached: Arc<AtomicBool>,
     commands: mpsc::Sender<CloudCommand>,
     native: Option<Arc<codex_cloud_client::Client>>,
+    viewer: Option<Arc<(String, String)>>,
     prepared_turns: Option<(Arc<str>, Arc<codex_cloud_client::Client>)>,
     title_client: Option<Arc<CloudTitleClient>>,
     pub(super) plugin_catalog: Option<Arc<CloudPluginCatalog>>,
@@ -268,7 +281,7 @@ impl CloudClient {
         mpsc::UnboundedSender<AppServerEvent>,
     ) {
         Self::channel_with_native(
-            capacity, /*native*/ None, /*title_client*/ None,
+            capacity, /*native*/ None, /*viewer*/ None, /*title_client*/ None,
             /*plugin_catalog*/ None,
         )
     }
@@ -276,6 +289,7 @@ impl CloudClient {
     pub(super) fn channel_with_native(
         capacity: usize,
         native: Option<codex_cloud_client::Client>,
+        viewer: Option<(String, String)>,
         title_client: Option<CloudTitleClient>,
         plugin_catalog: Option<CloudPluginCatalog>,
     ) -> (
@@ -297,7 +311,9 @@ impl CloudClient {
                     reconnect: Default::default(),
                     attached: Default::default(),
                     visible: automatic.then(Default::default),
+                    history_login: None,
                     native: native.map(Arc::new),
+                    viewer: viewer.map(Arc::new),
                     prepared_turns: None,
                     title_client: title_client.map(Arc::new),
                     skill_download: SkillDownloads::default(),
@@ -398,11 +414,37 @@ impl CloudRequestHandle {
 
     pub(crate) async fn uploaded_skills(
         &self,
-    ) -> color_eyre::eyre::Result<Option<Vec<codex_core_plugins::remote::AccountSkill>>> {
+    ) -> color_eyre::eyre::Result<codex_core_plugins::remote::AccountSkillCatalog> {
         let Some(catalog) = &self.plugin_catalog else {
-            return Ok(Some(Vec::new()));
+            return Ok(codex_core_plugins::remote::AccountSkillCatalog {
+                linked: Some(Default::default()),
+                chatgpt: Some(Vec::new()),
+            });
         };
         catalog.uploaded_skills().await
+    }
+
+    /// The user and workspace of this connection, even if the local login changes later.
+    pub fn viewer(&self) -> Option<(&str, &str)> {
+        self.viewer
+            .as_deref()
+            .map(|(user, account)| (user.as_str(), account.as_str()))
+    }
+
+    /// Look up a saved ID outside the current history page without opening the thread.
+    pub async fn discover_thread(
+        &self,
+        thread_id: &str,
+    ) -> color_eyre::Result<Option<(codex_app_server_protocol::Thread, bool)>> {
+        let Some(client) = &self.native else {
+            return Ok(None);
+        };
+        let Some((mut thread, unread)) = client.discover_thread(thread_id).await? else {
+            return Ok(None);
+        };
+        crate::cloud_backend::use_paginated_history(&mut thread);
+        let thread = serde_json::from_value(serde_json::to_value(thread)?)?;
+        Ok(Some((thread, unread)))
     }
 
     /// Whether the worker has an installed reply stream that can deliver inventory updates.
@@ -582,6 +624,18 @@ impl CloudRequestHandle {
             .is_none_or(|catalog| catalog.model_catalog_is_current())
     }
 
+    /// Check a voice request against the current credential for this connection's login.
+    pub async fn matches_voice_login(&self, account_id: &str, token: &str) -> bool {
+        let Some(catalog) = &self.plugin_catalog else {
+            return false;
+        };
+        catalog.current_token_matches(token).await
+            && !self.commands.is_closed()
+            && self.native.as_ref().is_some_and(|client| {
+                client.matches_account(account_id) && client.model_catalog_is_current()
+            })
+    }
+
     async fn model_list(
         catalog: &codex_cloud_client::Client,
         params: &ModelListParams,
@@ -657,6 +711,18 @@ impl CloudRequestHandle {
         crate::decode_typed_response("cloud/submitUserMessage", response)
     }
 
+    pub async fn fork_thread(
+        &self,
+        thread_id: String,
+        last_turn_id: Option<String>,
+    ) -> Result<String, TypedRequestError> {
+        let operation = CloudOperation::ForkThread {
+            thread_id,
+            last_turn_id,
+        };
+        crate::decode_typed_response("thread/fork", self.send(operation).await)
+    }
+
     /// Keep these conversations subscribed across navigation and idle turns.
     /// Returns false if the serving login cannot be rechecked for an automatic attach.
     pub fn set_visible_threads(&self, ids: HashSet<String>) -> bool {
@@ -673,18 +739,47 @@ impl CloudRequestHandle {
         request_id: RequestId,
         params: codex_app_server_protocol::ThreadResumeParams,
     ) -> Result<(codex_app_server_protocol::ThreadResumeResponse, Self), TypedRequestError> {
+        self.prepare_resume(request_id, params, /*visible*/ false)
+            .await
+    }
+
+    /// Read history on an independent scope. Committing parks the stream without
+    /// granting write admission. Use `select_visible_thread` to select it in the background.
+    pub async fn prepare_visible_thread(
+        &self,
+        request_id: RequestId,
+        params: codex_app_server_protocol::ThreadResumeParams,
+    ) -> Result<(ThreadResumeResponse, Self), TypedRequestError> {
+        self.prepare_resume(request_id, params, /*visible*/ true)
+            .await
+    }
+
+    async fn prepare_resume(
+        &self,
+        request_id: RequestId,
+        params: codex_app_server_protocol::ThreadResumeParams,
+        visible: bool,
+    ) -> Result<(ThreadResumeResponse, Self), TypedRequestError> {
         let prepared_turns = self
             .native
             .as_ref()
             .map(|client| (Arc::from(params.thread_id.as_str()), Arc::clone(client)));
         let (commands, history) = mpsc::channel(/*capacity*/ 1);
-        let response = self
-            .send(CloudOperation::PrepareThreadResume {
+        let params = Box::new(params);
+        let operation = if visible {
+            CloudOperation::PrepareVisibleThread {
                 request_id,
-                params: Box::new(params),
+                params,
                 history,
-            })
-            .await;
+            }
+        } else {
+            CloudOperation::PrepareThreadResume {
+                request_id,
+                params,
+                history,
+            }
+        };
+        let response = self.send(operation).await;
         let snapshot = crate::decode_typed_response("thread/resume", response)?;
         Ok((
             snapshot,
@@ -693,7 +788,9 @@ impl CloudRequestHandle {
                 reconnect: self.reconnect.clone(),
                 attached: self.attached.clone(),
                 visible: None,
+                history_login: self.plugin_catalog.clone().filter(|_| visible),
                 native: None,
+                viewer: None,
                 prepared_turns,
                 title_client: None,
                 skill_download: SkillDownloads::default(),
@@ -787,8 +884,57 @@ impl CloudRequestHandle {
     }
 
     pub(crate) async fn request(&self, request: ClientRequest) -> io::Result<RequestResult> {
+        // Limit stack use in the shared TUI request path, including for local sessions.
+        let result = Box::pin(self.request_page_or_command(request)).await;
+        if let Some(catalog) = &self.history_login
+            && !Box::pin(catalog.bound_login_is_current()).await
+        {
+            return Err(io::Error::other(crate::CloudRecoverySignInChanged));
+        }
+        result
+    }
+
+    async fn request_page_or_command(&self, request: ClientRequest) -> io::Result<RequestResult> {
         if let ClientRequest::TurnInterrupt { params, .. } = &request {
             self.cancel_skill_download(&params.thread_id);
+        }
+        // Exporting saved history can take a while. Keep it off the live turn queue.
+        if let (Some(client), ClientRequest::FeedbackUpload { params, .. }) =
+            (&self.native, &request)
+        {
+            let params = &params.feedback;
+            let consent = params
+                .tags
+                .as_ref()
+                .and_then(|tags| tags.get("internal_safety_share_consent"));
+            if !params.include_logs
+                || consent.map(String::as_str) != Some("v1")
+                || params
+                    .extra_log_files
+                    .as_ref()
+                    .is_some_and(|files| !files.is_empty())
+            {
+                return Ok(Err(JSONRPCErrorError {
+                    code: -32602,
+                    message: "Cloud feedback requires consent to share saved history and cannot include local files.".into(),
+                    data: None,
+                }));
+            }
+            if !Box::pin(self.preview_login_is_current()).await {
+                return Err(io::Error::other(crate::CloudRecoverySignInChanged));
+            }
+            let result = Box::pin(client.upload_feedback_with_history(
+                params.thread_id.as_deref().unwrap_or_default(),
+                &params.classification,
+                params.reason.as_deref(),
+            ))
+            .await;
+            // Cloud's feedback/upload response carries the Sentry event ID in threadId.
+            return Ok(crate::cloud_backend::request_result(
+                result
+                    .map(|id| serde_json::json!({ "threadId": id }))
+                    .map_err(Into::into),
+            ));
         }
         // Prepared turn metadata is stateless. Read it alongside the worker's item
         // page, which owns partial-history warnings. Retiring the scope cancels the read.
@@ -799,8 +945,14 @@ impl CloudRequestHandle {
             return tokio::select! {
                 biased;
                 () = self.commands.closed() => Err(io::Error::other(PreparedResumeEnded)),
-                page = Box::pin(crate::cloud_backend::list_turns(client, params.clone())) =>
-                    Ok(crate::cloud_backend::request_result(page)),
+                page = Box::pin(async {
+                    if let Some(catalog) = &self.history_login
+                        && !catalog.bound_login_is_current().await {
+                        return Err(io::Error::other(crate::CloudRecoverySignInChanged));
+                    }
+                    let page = crate::cloud_backend::list_turns(client, params.clone()).await;
+                    crate::cloud_backend::history_result(page, self.history_login.is_some())
+                }) => page,
             };
         }
         // Catalog reads must not occupy the serialized send and attachment lane.

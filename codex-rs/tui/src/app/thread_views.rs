@@ -385,7 +385,9 @@ impl App {
             .collect();
         let selected = self.thread_views.selected;
         self.thread_views.views.retain(|key, view| {
-            if *key == selected {
+            if *key == selected
+                || (keep_subscribed_views && view.chat_widget.cloud_connection_pending())
+            {
                 return true;
             }
             if keep_subscribed_views
@@ -417,7 +419,7 @@ impl App {
                 .backend_id
                 .is_none_or(|owner| owner == key.backend_id)
         {
-            channel.history_may_be_incomplete = true;
+            channel.mark_history_gap();
         }
         if self
             .thread_views
@@ -517,6 +519,7 @@ impl App {
     }
 
     pub(super) fn refresh_parked_plugin_inventory(&mut self, owner: BackendId) {
+        self.invalidate_cloud_account_skills(owner);
         let selected = self.thread_views.current_key();
         for (key, widget) in self.displayed_backend_editors(owner) {
             if key != selected {

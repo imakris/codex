@@ -25,12 +25,10 @@ impl AsyncQuestions {
     pub(crate) fn handle_mouse(&mut self, event: MouseEvent) -> bool {
         if self.text_selection.borrow_mut().handle_mouse(event) {
             self.composer.clear_mouse_selection();
-            self.snooze_auto_resolution();
             return true;
         }
         if self.answer_mouse_ready && self.focus_is_notes() && self.composer.handle_mouse(event) {
             self.text_selection.borrow_mut().clear();
-            self.snooze_auto_resolution();
             return true;
         }
         if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
