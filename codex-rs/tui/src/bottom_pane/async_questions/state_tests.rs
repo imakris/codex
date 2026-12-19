@@ -496,10 +496,11 @@ fn clipped_other_option_copy_uses_painted_rows() {
     assert_eq!(editor.composer.current_text(), "Typed answer");
     assert_eq!(editor.selected_option_index(), Some(1));
     editor.handle_key_event(KeyCode::Enter.into());
-    assert!(matches!(
-        editor.submission,
-        Some(QuestionSubmission::Submit(_))
-    ));
+    let submission = editor.submission.expect("answer submitted");
+    assert!(!submission.queued);
+    let replies = crate::async_question_reply::parse(&submission.text).expect("question reply");
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].answer, "Second choice spans two rows");
 }
 
 #[test]

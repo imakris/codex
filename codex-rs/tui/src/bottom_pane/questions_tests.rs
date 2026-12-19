@@ -109,10 +109,15 @@ fn expanded_question_option_copy_omits_markers_and_soft_wraps() {
         Some(label)
     );
     pane.handle_key_event(KeyCode::Enter.into());
-    assert!(matches!(
-        pane.questions.as_ref().unwrap().submission,
-        Some(QuestionSubmission::Submit(_))
-    ));
+    let submission = pane
+        .questions
+        .as_ref()
+        .and_then(|questions| questions.submission.as_ref())
+        .expect("answer submitted");
+    assert!(!submission.queued);
+    let replies = crate::async_question_reply::parse(&submission.text).expect("question reply");
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].answer, label);
 }
 
 #[test]
