@@ -63,11 +63,21 @@ fn ambient_pet_footer_width_keeps_status_input_and_cursor_aligned() {
     let mut composer = composer();
     composer.set_text_content("hello".into(), Vec::new(), Vec::new());
     composer.set_status_line(Some(Line::from("s".repeat(70)).into()));
-    let footer = TranscriptFooter {
-        text: Line::from("Find: ".to_string() + &"needle".repeat(12)).into(),
-        cursor_column: Some(72),
-        is_interactive: true,
+    // Keep the focus state supplied by the actual Find footer; vary only its layout inputs.
+    let find_footer = |text, cursor_column| {
+        let mut transcript = crate::transcript_view::TranscriptView::default();
+        transcript.begin_search();
+        let mut footer = transcript
+            .footer_with_navigation(80, crate::motion::MotionMode::Reduced, "")
+            .expect("active Find footer");
+        footer.text = text;
+        footer.cursor_column = Some(cursor_column);
+        footer
     };
+    let footer = find_footer(
+        Line::from("Find: ".to_string() + &"needle".repeat(12)).into(),
+        72,
+    );
     let options = composer.resolve_render_options(ComposerRenderOptions {
         footer: Some(&footer),
         textarea_right_reserve: 11,
@@ -89,11 +99,10 @@ fn ambient_pet_footer_width_keeps_status_input_and_cursor_aligned() {
         Some((hint_area.x + 72, hint_area.y))
     );
 
-    let multiline_footer = TranscriptFooter {
-        text: vec![Line::from("Find: needle"), Line::from("Enter next")].into(),
-        cursor_column: Some(8),
-        is_interactive: true,
-    };
+    let multiline_footer = find_footer(
+        vec![Line::from("Find: needle"), Line::from("Enter next")].into(),
+        8,
+    );
     let multiline_options = ComposerRenderOptions {
         footer: Some(&multiline_footer),
         ..options
